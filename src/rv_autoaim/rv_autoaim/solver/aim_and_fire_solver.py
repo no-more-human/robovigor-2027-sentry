@@ -249,10 +249,11 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             else best_plate.pos_world_m
         )
 
+        cos_pitch = math.cos(self.armor_pitch_rad)
         plate_normal = np.array(
             [
-                math.cos(best_plate.yaw_world_rad),
-                math.sin(best_plate.yaw_world_rad),
+                cos_pitch * math.cos(best_plate.yaw_world_rad),
+                cos_pitch * math.sin(best_plate.yaw_world_rad),
                 math.sin(self.armor_pitch_rad),
             ],
             dtype=np.float64,
@@ -293,7 +294,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             and yaw_err <= yaw_hit_window
             and pitch_err <= self.pitch_window_rad
             and ballistic_plate.effective_hit_speed_ok
-            and ekf.lost_sec < self.max_fire_lost_sec
+            and (ekf.lost_sec <= 0.0 or ekf.lost_sec < self.max_fire_lost_sec)
         )
 
         fire = 0
@@ -365,7 +366,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             yaw_err <= yaw_win
             and pitch_err <= self.pitch_window_rad
             and sol.effective_hit_speed_ok
-            and kf_cv.lost_sec < self.max_fire_lost_sec
+            and (kf_cv.lost_sec <= 0.0 or kf_cv.lost_sec < self.max_fire_lost_sec)
             and self._check_fire_rate_budget(now_sec, ctrl)
         ):
             fire = 1

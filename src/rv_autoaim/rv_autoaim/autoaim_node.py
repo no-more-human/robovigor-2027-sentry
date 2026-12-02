@@ -20,6 +20,7 @@ import time
 from typing import Optional
 
 import numpy as np
+from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
@@ -96,11 +97,12 @@ class AutoaimNode(Node):
         self.declare_parameter("solver_type", "traditional")
         self.declare_parameter("world_frame_id", "world")
 
-        self.declare_parameter("topics.image_raw", "/camera/image_raw")
-        self.declare_parameter("topics.gimbal_state", "/gimbal/state")
-        self.declare_parameter("topics.vision_ctrl", "/decision/vision_ctrl")
-        self.declare_parameter("topics.gimbal_cmd", "/autoaim/gimbal_cmd")
-        self.declare_parameter("topics.target", "/autoaim/target")
+        ro_desc = ParameterDescriptor(read_only=True)
+        self.declare_parameter("topics.image_raw", "/camera/image_raw", descriptor=ro_desc)
+        self.declare_parameter("topics.gimbal_state", "/gimbal/state", descriptor=ro_desc)
+        self.declare_parameter("topics.vision_ctrl", "/decision/vision_ctrl", descriptor=ro_desc)
+        self.declare_parameter("topics.gimbal_cmd", "/autoaim/gimbal_cmd", descriptor=ro_desc)
+        self.declare_parameter("topics.target", "/autoaim/target", descriptor=ro_desc)
 
         self.declare_parameter("detector.backend", "auto")
         self.declare_parameter("detector.model_path", "models/armor_detector/best_256n_legacy2026.onnx")
@@ -323,7 +325,7 @@ class AutoaimNode(Node):
         stamp_sec = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
         if math.isfinite(stamp_sec) and stamp_sec > 0.0:
             if self._last_frame_stamp is None:
-                raw_dt = 0.01
+                raw_dt = mono_dt
             else:
                 stamp_dt = stamp_sec - self._last_frame_stamp
                 if math.isfinite(stamp_dt) and 0.0 < stamp_dt <= 5.0:
