@@ -84,6 +84,12 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         yaw_zero_bias_rad: float = 0.0,
         pitch_zero_bias_rad: float = 0.0,
         command_deadband_rad: float = 0.0,
+        armor_pitch_rad: float = 0.261799,
+        default_patrol_scan_speed_rad_s: float = 1.4,
+        patrol_pitch_rad: float = -0.06,
+        hurt_pitch_rad: float = -0.05,
+        min_tracked_frames: int = 2,
+        max_fire_lost_sec: float = 0.05,
     ) -> None:
         self.projectile = projectile_solver
         self.small_armor_width_m = float(small_armor_width_m)
@@ -96,6 +102,12 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         self.yaw_zero_bias_rad = float(yaw_zero_bias_rad)
         self.pitch_zero_bias_rad = float(pitch_zero_bias_rad)
         self.command_deadband_rad = float(command_deadband_rad)
+        self.armor_pitch_rad = float(armor_pitch_rad)
+        self.default_patrol_scan_speed_rad_s = float(default_patrol_scan_speed_rad_s)
+        self.patrol_pitch_rad = float(patrol_pitch_rad)
+        self.hurt_pitch_rad = float(hurt_pitch_rad)
+        self.min_tracked_frames = max(1, int(min_tracked_frames))
+        self.max_fire_lost_sec = max(0.0, float(max_fire_lost_sec))
 
         self._last_fire_sec = 0.0
         self._scan_phase = 0.0
@@ -113,7 +125,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
                 tracking=False,
                 mode=1,
                 yaw_target_rad=float(directive.hurt_target_yaw_rad),
-                pitch_target_rad=-0.05,
+                pitch_target_rad=self.hurt_pitch_rad,
                 yaw_vel_ff_rad_s=0.0,
                 pitch_vel_ff_rad_s=0.0,
                 fire=0,
@@ -143,7 +155,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
                 tracking=False,
                 mode=0,
                 yaw_target_rad=scan_yaw,
-                pitch_target_rad=-0.06,  # 轻微低头俯视平地敌车装甲板高度
+                pitch_target_rad=self.patrol_pitch_rad,  # 轻微低头俯视平地敌车装甲板高度
                 yaw_vel_ff_rad_s=yaw_ff,
                 pitch_vel_ff_rad_s=0.0,
                 fire=0,
@@ -185,8 +197,12 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         now_sec: float,
         directive: Optional[VisionCtrlDirective] = None,
     ) -> AimControlOutput:
-        ctrl = directive if directive is not None else VisionCtrlDirective()
-        if not ekf.initialized or ekf.tracked_frames < 2:
+        ctrl = (
+            directive
+            if directive is not None
+            else VisionCtrlDirective(scan_speed_rad_s=self.default_patrol_scan_speed_rad_s)
+        )
+        if not ekf.initialized or ekf.tracked_frames < self.min_tracked_frames:
             return self._compute_idle_or_scan(current_yaw_rad, current_pitch_rad, now_sec, ctrl)
 
         self._last_solve_sec = now_sec
@@ -197,7 +213,8 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         if approx_dist > self.max_effective_range_m:
             return self._compute_idle_or_scan(current_yaw_rad, current_pitch_rad, now_sec, ctrl)
 
-        t_fly = approx_dist / max(15.0, self.projectile.bullet_speed_mps)
+        min_bullet_speed = max(1e-3, self.projectile.bullet_speed_min)
+        t_fly = approx_dist / max(min_bullet_speed, self.projectile.bullet_speed_mps)
         for _ in range(2):
             c_pred = ekf.predict_center_at(self.pipeline_latency_sec + t_fly)
             sol_c = self.projectile.solve(c_pred)
@@ -233,7 +250,11 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         )
 
         plate_normal = np.array(
-            [math.cos(best_plate.yaw_world_rad), math.sin(best_plate.yaw_world_rad), 0.2588],
+            [
+                math.cos(best_plate.yaw_world_rad),
+                math.sin(best_plate.yaw_world_rad),
+                math.sin(self.armor_pitch_rad),
+            ],
             dtype=np.float64,
         )
         ballistic_plate = self.projectile.solve(best_plate.pos_world_m, target_normal_world=plate_normal)
@@ -272,7 +293,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             and yaw_err <= yaw_hit_window
             and pitch_err <= self.pitch_window_rad
             and ballistic_plate.effective_hit_speed_ok
-            and ekf.lost_sec < 0.05
+            and ekf.lost_sec < self.max_fire_lost_sec
         )
 
         fire = 0
@@ -309,13 +330,18 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         directive: Optional[VisionCtrlDirective] = None,
     ) -> AimControlOutput:
         """适配 6 维保底 KalmanCV3D 的超前弹道与动态窗口火控接口。"""
-        ctrl = directive if directive is not None else VisionCtrlDirective()
-        if not kf_cv.initialized or kf_cv.tracked_frames < 2:
+        ctrl = (
+            directive
+            if directive is not None
+            else VisionCtrlDirective(scan_speed_rad_s=self.default_patrol_scan_speed_rad_s)
+        )
+        if not kf_cv.initialized or kf_cv.tracked_frames < self.min_tracked_frames:
             return self._compute_idle_or_scan(current_yaw_rad, current_pitch_rad, now_sec, ctrl)
 
         self._last_solve_sec = now_sec
         dist0 = max(0.5, float(np.linalg.norm(kf_cv.position[:2])))
-        t_fly = dist0 / max(15.0, self.projectile.bullet_speed_mps)
+        min_bullet_speed = max(1e-3, self.projectile.bullet_speed_min)
+        t_fly = dist0 / max(min_bullet_speed, self.projectile.bullet_speed_mps)
         for _ in range(2):
             p_pred = kf_cv.predict_position_ahead(self.pipeline_latency_sec + t_fly)
             sol = self.projectile.solve(p_pred)
@@ -339,7 +365,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             yaw_err <= yaw_win
             and pitch_err <= self.pitch_window_rad
             and sol.effective_hit_speed_ok
-            and kf_cv.lost_sec < 0.05
+            and kf_cv.lost_sec < self.max_fire_lost_sec
             and self._check_fire_rate_budget(now_sec, ctrl)
         ):
             fire = 1

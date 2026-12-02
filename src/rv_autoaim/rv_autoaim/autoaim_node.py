@@ -14,6 +14,8 @@
 ================================================================================
 """
 import math
+import os
+from pathlib import Path
 import time
 from typing import Optional
 
@@ -33,6 +35,55 @@ from rv_autoaim.trackers.robot_ekf import RobotSpinEKF
 from rv_interfaces.msg import ArmorTarget, GimbalCmd, GimbalState, SentryVisionCtrl
 
 
+def _resolve_resource_path(raw_path: str) -> str:
+    """解析相对资源路径：CWD 不存在时依次通过环境变量、ROS 前缀与包路径向上回溯定位仓库根目录。"""
+    if not raw_path:
+        return raw_path
+    rel_path = Path(raw_path).expanduser()
+    if rel_path.is_absolute() or rel_path.exists():
+        return str(rel_path)
+
+    search_roots: list[Path] = []
+    env_ws = os.environ.get("ROBOVIGOR_WS", "").strip()
+    if env_ws:
+        search_roots.append(Path(env_ws).expanduser())
+
+    for env_var in ("COLCON_PREFIX_PATH", "AMENT_PREFIX_PATH"):
+        raw_prefixes = os.environ.get(env_var, "")
+        for entry in raw_prefixes.split(os.pathsep):
+            if entry.strip():
+                p_entry = Path(entry.strip()).expanduser()
+                search_roots.append(p_entry)
+                search_roots.extend(p_entry.parents)
+
+    try:
+        from ament_index_python.packages import get_package_share_directory
+
+        share_dir = Path(get_package_share_directory("rv_autoaim"))
+        search_roots.append(share_dir)
+        search_roots.extend(share_dir.parents)
+    except Exception:
+        pass
+
+    this_file = Path(__file__)
+    search_roots.extend(this_file.resolve().parents)
+    search_roots.extend(this_file.absolute().parents)
+    search_roots.append(Path("/ws"))
+
+    seen: set[Path] = set()
+    for root in search_roots:
+        if root in seen:
+            continue
+        seen.add(root)
+        candidate = root / rel_path
+        if candidate.exists():
+            return str(candidate)
+
+    if env_ws:
+        return str(Path(env_ws).expanduser() / rel_path)
+    return raw_path
+
+
 class AutoaimNode(Node):
     """串联检测 -> IPPE PnP -> 世界系变换 -> 3D EKF -> 空气阻力弹道 -> 动态火控的 ROS 2 主节点。"""
 
@@ -42,6 +93,14 @@ class AutoaimNode(Node):
         # 声明全套可配置参数（均由 sentry_autoaim.yaml / infantry_autoaim.yaml / heavy_autoaim.yaml 注入）
         self.declare_parameter("robot_type", "sentry")
         self.declare_parameter("default_self_color", "red")
+        self.declare_parameter("solver_type", "traditional")
+        self.declare_parameter("world_frame_id", "world")
+
+        self.declare_parameter("topics.image_raw", "/camera/image_raw")
+        self.declare_parameter("topics.gimbal_state", "/gimbal/state")
+        self.declare_parameter("topics.vision_ctrl", "/decision/vision_ctrl")
+        self.declare_parameter("topics.gimbal_cmd", "/autoaim/gimbal_cmd")
+        self.declare_parameter("topics.target", "/autoaim/target")
 
         self.declare_parameter("detector.backend", "auto")
         self.declare_parameter("detector.model_path", "models/armor_detector/best_256n_legacy2026.onnx")
@@ -68,6 +127,17 @@ class AutoaimNode(Node):
         self.declare_parameter("tracker.max_lost_sec", 0.35)
         self.declare_parameter("tracker.armor_num", 4)
         self.declare_parameter("tracker.default_radius_m", 0.25)
+        self.declare_parameter("tracker.min_radius_m", 0.18)
+        self.declare_parameter("tracker.max_radius_m", 0.36)
+        self.declare_parameter("tracker.q_pos", 0.05)
+        self.declare_parameter("tracker.q_vel", 8.0)
+        self.declare_parameter("tracker.q_yaw", 0.08)
+        self.declare_parameter("tracker.q_vyaw", 25.0)
+        self.declare_parameter("tracker.q_radius", 0.001)
+        self.declare_parameter("tracker.r_xyz", 0.0025)
+        self.declare_parameter("tracker.r_yaw", 0.02)
+        self.declare_parameter("tracker.distance_weight", 60.0)
+        self.declare_parameter("tracker.coasting_confidence", 0.6)
 
         self.declare_parameter("ballistics.bullet_speed_default_mps", 23.5)
         self.declare_parameter("ballistics.bullet_speed_min_mps", 16.0)
@@ -83,6 +153,11 @@ class AutoaimNode(Node):
         self.declare_parameter("fire_control.hit_window_scale", 0.75)
         self.declare_parameter("fire_control.pitch_window_rad", 0.030)
         self.declare_parameter("fire_control.command_deadband_rad", 0.0)
+        self.declare_parameter("fire_control.default_patrol_scan_speed_rad_s", 1.4)
+        self.declare_parameter("fire_control.patrol_pitch_rad", -0.06)
+        self.declare_parameter("fire_control.hurt_pitch_rad", -0.05)
+        self.declare_parameter("fire_control.min_tracked_frames", 2)
+        self.declare_parameter("fire_control.max_fire_lost_sec", 0.05)
 
         self.declare_parameter("web_monitor.enable", False)
         self.declare_parameter("web_monitor.host", "0.0.0.0")
@@ -92,11 +167,20 @@ class AutoaimNode(Node):
         default_self = str(self.get_parameter("default_self_color").value).lower()
         self._self_color_id = 1 if default_self == "red" else 2
         self._tracker_type = str(self.get_parameter("tracker.type").value).lower()
+        self._world_frame_id = str(self.get_parameter("world_frame_id").value)
+        self._distance_weight = float(self.get_parameter("tracker.distance_weight").value)
+        self._coasting_confidence = float(self.get_parameter("tracker.coasting_confidence").value)
+        self._default_patrol_scan_speed_rad_s = float(
+            self.get_parameter("fire_control.default_patrol_scan_speed_rad_s").value
+        )
+
+        model_path = _resolve_resource_path(str(self.get_parameter("detector.model_path").value))
+        labels_yaml = _resolve_resource_path(str(self.get_parameter("detector.labels_yaml").value))
 
         # 初始化算法流水线各组件
         self.detector = YoloArmorDetector(
-            model_path=str(self.get_parameter("detector.model_path").value),
-            labels_yaml=str(self.get_parameter("detector.labels_yaml").value),
+            model_path=model_path,
+            labels_yaml=labels_yaml,
             backend=str(self.get_parameter("detector.backend").value),
             conf_threshold=float(self.get_parameter("detector.conf_threshold").value),
             nms_threshold=float(self.get_parameter("detector.nms_threshold").value),
@@ -106,20 +190,30 @@ class AutoaimNode(Node):
 
         armor_w = float(self.get_parameter("geometry.small_armor_width_m").value)
         armor_h = float(self.get_parameter("geometry.small_armor_height_m").value)
+        armor_pitch = float(self.get_parameter("geometry.armor_pitch_rad").value)
         self.pose_solver = ArmorPoseSolver(
             camera_matrix=self.get_parameter("geometry.camera_matrix").value,
             dist_coeffs=self.get_parameter("geometry.dist_coeffs").value,
             cam_in_gimbal_flu_m=self.get_parameter("geometry.cam_in_gimbal_flu_m").value,
             small_armor_width_m=armor_w,
             small_armor_height_m=armor_h,
-            expected_armor_pitch_rad=float(self.get_parameter("geometry.armor_pitch_rad").value),
+            expected_armor_pitch_rad=armor_pitch,
         )
 
         max_lost = float(self.get_parameter("tracker.max_lost_sec").value)
         self.ekf = RobotSpinEKF(
             armor_num=int(self.get_parameter("tracker.armor_num").value),
             default_radius_m=float(self.get_parameter("tracker.default_radius_m").value),
+            min_radius_m=float(self.get_parameter("tracker.min_radius_m").value),
+            max_radius_m=float(self.get_parameter("tracker.max_radius_m").value),
             max_lost_sec=max_lost,
+            q_pos=float(self.get_parameter("tracker.q_pos").value),
+            q_vel=float(self.get_parameter("tracker.q_vel").value),
+            q_yaw=float(self.get_parameter("tracker.q_yaw").value),
+            q_vyaw=float(self.get_parameter("tracker.q_vyaw").value),
+            q_radius=float(self.get_parameter("tracker.q_radius").value),
+            r_xyz=float(self.get_parameter("tracker.r_xyz").value),
+            r_yaw=float(self.get_parameter("tracker.r_yaw").value),
         )
         self.kf_cv = KalmanCV3D(max_lost_sec=max_lost)
 
@@ -147,6 +241,12 @@ class AutoaimNode(Node):
             yaw_zero_bias_rad=float(self.get_parameter("geometry.yaw_zero_bias_rad").value),
             pitch_zero_bias_rad=float(self.get_parameter("geometry.pitch_zero_bias_rad").value),
             command_deadband_rad=float(self.get_parameter("fire_control.command_deadband_rad").value),
+            armor_pitch_rad=armor_pitch,
+            default_patrol_scan_speed_rad_s=self._default_patrol_scan_speed_rad_s,
+            patrol_pitch_rad=float(self.get_parameter("fire_control.patrol_pitch_rad").value),
+            hurt_pitch_rad=float(self.get_parameter("fire_control.hurt_pitch_rad").value),
+            min_tracked_frames=int(self.get_parameter("fire_control.min_tracked_frames").value),
+            max_fire_lost_sec=float(self.get_parameter("fire_control.max_fire_lost_sec").value),
         )
 
         self.monitor = WebDebugMonitor(
@@ -161,8 +261,9 @@ class AutoaimNode(Node):
         self._imu_quat = [0.0, 0.0, 0.0, 1.0]
         self._current_yaw_rad = 0.0
         self._current_pitch_rad = 0.0
-        self._directive = VisionCtrlDirective()
+        self._directive = VisionCtrlDirective(scan_speed_rad_s=self._default_patrol_scan_speed_rad_s)
         self._last_frame_mono: Optional[float] = None
+        self._last_frame_stamp: Optional[float] = None
         self._fps_ema = 0.0
 
         sensor_qos = QoSProfile(
@@ -170,12 +271,18 @@ class AutoaimNode(Node):
             history=HistoryPolicy.KEEP_LAST,
             depth=2,
         )
-        self._cmd_pub = self.create_publisher(GimbalCmd, "/autoaim/gimbal_cmd", sensor_qos)
-        self._target_pub = self.create_publisher(ArmorTarget, "/autoaim/target", 10)
+        gimbal_cmd_topic = str(self.get_parameter("topics.gimbal_cmd").value)
+        target_topic = str(self.get_parameter("topics.target").value)
+        gimbal_state_topic = str(self.get_parameter("topics.gimbal_state").value)
+        vision_ctrl_topic = str(self.get_parameter("topics.vision_ctrl").value)
+        image_raw_topic = str(self.get_parameter("topics.image_raw").value)
 
-        self.create_subscription(GimbalState, "/gimbal/state", self._on_gimbal_state, sensor_qos)
-        self.create_subscription(SentryVisionCtrl, "/decision/vision_ctrl", self._on_vision_ctrl, 10)
-        self.create_subscription(Image, "/camera/image_raw", self._on_image, sensor_qos)
+        self._cmd_pub = self.create_publisher(GimbalCmd, gimbal_cmd_topic, sensor_qos)
+        self._target_pub = self.create_publisher(ArmorTarget, target_topic, 10)
+
+        self.create_subscription(GimbalState, gimbal_state_topic, self._on_gimbal_state, sensor_qos)
+        self.create_subscription(SentryVisionCtrl, vision_ctrl_topic, self._on_vision_ctrl, 10)
+        self.create_subscription(Image, image_raw_topic, self._on_image, sensor_qos)
 
         self.get_logger().info(
             f"AutoaimNode ready | detector={self.detector.active_backend} | tracker={self._tracker_type} | "
@@ -191,21 +298,48 @@ class AutoaimNode(Node):
         self.projectile.update_measured_speed(float(msg.bullet_speed_mps))
 
     def _on_vision_ctrl(self, msg: SentryVisionCtrl) -> None:
+        raw_scan_speed = float(msg.scan_speed_rad_s)
+        scan_speed = (
+            raw_scan_speed
+            if abs(raw_scan_speed) > 1e-6
+            else self._default_patrol_scan_speed_rad_s
+        )
         self._directive = VisionCtrlDirective(
             force_ceasefire=bool(msg.force_ceasefire),
             enable_scan=bool(msg.enable_scan),
             scan_center_yaw_rad=float(msg.scan_center_yaw_rad),
             scan_amplitude_rad=float(msg.scan_amplitude_rad),
-            scan_speed_rad_s=float(msg.scan_speed_rad_s),
+            scan_speed_rad_s=scan_speed,
             force_turn_to_hurt=bool(msg.force_turn_to_hurt),
             hurt_target_yaw_rad=float(msg.hurt_target_yaw_rad),
             max_fire_rate_hz=int(msg.max_fire_rate_hz),
         )
 
+    def _compute_frame_dt(self, msg: Image, now_mono: float) -> float:
+        """优先采用有效的图像 Header 时间戳差值计算 dt，时间戳为 0 或跳变异常时回退 perf_counter。"""
+        mono_dt = 0.01 if self._last_frame_mono is None else (now_mono - self._last_frame_mono)
+        self._last_frame_mono = now_mono
+
+        stamp_sec = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        if math.isfinite(stamp_sec) and stamp_sec > 0.0:
+            if self._last_frame_stamp is None:
+                raw_dt = 0.01
+            else:
+                stamp_dt = stamp_sec - self._last_frame_stamp
+                if math.isfinite(stamp_dt) and 0.0 < stamp_dt <= 5.0:
+                    raw_dt = stamp_dt
+                else:
+                    raw_dt = mono_dt
+            self._last_frame_stamp = stamp_sec
+        else:
+            self._last_frame_stamp = None
+            raw_dt = mono_dt
+
+        return min(0.2, max(1e-4, raw_dt))
+
     def _on_image(self, msg: Image) -> None:
         t0 = time.perf_counter()
-        dt = 0.01 if self._last_frame_mono is None else min(0.2, max(1e-4, t0 - self._last_frame_mono))
-        self._last_frame_mono = t0
+        dt = self._compute_frame_dt(msg, t0)
         inst_fps = 1.0 / dt
         self._fps_ema = inst_fps if self._fps_ema <= 0.0 else (0.9 * self._fps_ema + 0.1 * inst_fps)
 
@@ -225,7 +359,7 @@ class AutoaimNode(Node):
             if pose is None:
                 continue
             px_dist = float(np.linalg.norm(det.center_px - img_center))
-            score = px_dist + 60.0 * pose.distance_m
+            score = px_dist + self._distance_weight * pose.distance_m
             if score < best_score:
                 best_score = score
                 best_det = det
@@ -262,7 +396,7 @@ class AutoaimNode(Node):
         # 1. 发布云台控制消息 GimbalCmd
         cmd_msg = GimbalCmd()
         cmd_msg.header.stamp = now_ros
-        cmd_msg.header.frame_id = "world"
+        cmd_msg.header.frame_id = self._world_frame_id
         cmd_msg.mode = int(out.mode)
         cmd_msg.yaw_target_rad = float(out.yaw_target_rad)
         cmd_msg.pitch_target_rad = float(out.pitch_target_rad)
@@ -277,7 +411,7 @@ class AutoaimNode(Node):
         # 2. 发布跨网线敌情状态消息 ArmorTarget (供 Nano-B 行为树决策读取)
         tgt_msg = ArmorTarget()
         tgt_msg.header.stamp = now_ros
-        tgt_msg.header.frame_id = "world"
+        tgt_msg.header.frame_id = self._world_frame_id
         tgt_msg.locked = bool(out.tracking)
         tgt_msg.target_id = int(target_id)
         tgt_msg.armor_color = int(enemy_color_id)
@@ -291,7 +425,9 @@ class AutoaimNode(Node):
             tgt_msg.target_v_yaw_rad_s = float(omega)
             tgt_msg.radius_m = float(radius)
             tgt_msg.distance_m = float(out.distance_m)
-            tgt_msg.confidence = float(best_det.confidence) if best_det is not None else 0.6
+            tgt_msg.confidence = (
+                float(best_det.confidence) if best_det is not None else self._coasting_confidence
+            )
         self._target_pub.publish(tgt_msg)
 
         # 3. 可选渲染 Web Monitor 调试流
