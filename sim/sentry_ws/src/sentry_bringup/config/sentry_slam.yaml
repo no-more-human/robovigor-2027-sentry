@@ -1,0 +1,77 @@
+# slam_toolbox 在线异步建图参数（仿真）。
+# TF 链：map → world → odom → base_link。
+# world 与 odom 重合（sentry_spawn_robot 的静态 TF），所以 odom_frame 填 world，
+# SLAM 只负责发布 map → world。
+# 扫描输入 /scan_slam 由 Mid-360S 点云转换，参数见 sentry_mid360_scan.yaml。
+slam_toolbox:
+  ros__parameters:
+    # 求解器
+    solver_plugin: solver_plugins::CeresSolver
+    ceres_linear_solver: SPARSE_NORMAL_CHOLESKY
+    ceres_preconditioner: SCHUR_JACOBI
+    ceres_trust_strategy: LEVENBERG_MARQUARDT
+    ceres_dogleg_type: TRADITIONAL_DOGLEG
+    ceres_loss_function: None
+
+    # 坐标与话题
+    odom_frame: world
+    map_frame: map
+    base_frame: base_link
+    scan_topic: /scan_slam
+    mode: mapping              # 建图；接定位时改为 localization
+
+    # 地图原点 = 车辆出生点：map_start_pose 是机器人在 map 内的初始位姿，
+    # 置 [0,0,0] 后出生点即地图原点，场地与 RViz 视图都围绕出生点展开。
+    map_start_pose: [0.0, 0.0, 0.0]
+
+    # 建图输出
+    map_update_interval: 1.0   # 每秒刷新一次 /map，RViz 实时更新
+    resolution: 0.05           # 5 cm 栅格
+    max_laser_range: 15.0      # 与 sentry_mid360_scan.yaml 的 range_max 一致
+    transform_publish_period: 0.05
+    minimum_time_interval: 0.0
+    transform_timeout: 0.1
+    tf_buffer_duration: 60.0
+    stack_size_to_use: 40000000  # 序列化大地图需要更大的线程栈
+    throttle_scans: 1
+    debug_logging: false
+
+    # 扫描匹配：仿真里程计是 Gazebo 世界真值，关闭匹配（use_scan_matching: false）
+    # 后建图只用里程计位姿投影，地图 = 世界真值，与场地 Marker 精确对齐、零漂移；
+    # 平台台面等位置的散点也会精确落格，不再被匹配误差涂抹。实车接定位时改回 true。
+    use_scan_matching: false
+    use_scan_barycenter: true
+    minimum_travel_distance: 0.1    # 每走 10 cm 才插入一帧扫描，地图更干净
+    minimum_travel_heading: 0.1
+    scan_buffer_size: 10
+    scan_buffer_maximum_scan_distance: 15.0
+    link_match_minimum_response_fine: 0.1
+    link_scan_maximum_distance: 1.5
+    do_loop_closing: false         # 关闭匹配后无回环；实车定位时改回 true
+    loop_search_maximum_distance: 3.0
+    loop_match_minimum_chain_size: 10
+    loop_match_maximum_variance_coarse: 3.0
+    loop_match_minimum_response_coarse: 0.35
+    loop_match_minimum_response_fine: 0.45
+
+    # 相关匹配
+    correlation_search_space_dimension: 0.5
+    correlation_search_space_resolution: 0.01
+    correlation_search_space_smear_deviation: 0.1
+    loop_search_space_dimension: 8.0
+    loop_search_space_resolution: 0.05
+    loop_search_space_smear_deviation: 0.03
+
+    # 扫描匹配器
+    distance_variance_penalty: 0.5
+    angle_variance_penalty: 1.0
+    fine_search_angle_offset: 0.00349
+    coarse_search_angle_offset: 0.349
+    coarse_angle_resolution: 0.0349
+    minimum_angle_penalty: 0.9
+    minimum_distance_penalty: 0.5
+    use_response_expansion: true
+
+    # 占据栅格（描边门槛）：只有点云证据足够富集时才把格子画成障碍
+    min_pass_through: 2        # 至少 2 条光束穿过该格才判定占据，滤掉零星杂点
+    occupancy_threshold: 0.1   # 命中光束占穿过光束的比例 ≥ 10% 才描成占据

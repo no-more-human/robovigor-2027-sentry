@@ -1,0 +1,7 @@
+场地当前来源：liulebujianle/RoboVigor，提交 e2ddcdb1ebbef47eaeae3490fe0c897d69083659。
+目录：sentinel_ws/src/rm_arena/models/rmul_2027。
+配色源码：sentinel_ws/src/rm_arena/rm_arena/step_to_field.py。
+field.dae 材质、UV、顶点与 official_top.png 取自该提交；仅修正加载兼容性及向内白色压顶法线。
+model.sdf 的29个封闭碰撞盒与上游原文件一致。
+source/github_* 归档原文件，保留来源。旧STL转换资产仍保留，但当前model.sdf不再引用碰撞STL。
+代码、几何、纹理和赛事标识的权利仍归各自权利人，不因本次修改而重新授权。

@@ -1,0 +1,33 @@
+# Mid-360S 点云 → /scan_slam，供 slam_toolbox 建图使用。
+# 与 gazebo/lidar.xacro 保持一致：10 Hz、0.10–40 m，360°×59°。
+#
+# 高度带取 base_link 坐标（base_link 离地 0.116 m），按官方
+# RMUL2027_3V3_V1.0.0.stp 的场地结构逐项对齐：
+#   结构          世界系高度   base_link 高度
+#   地面          0 m           -0.116 m          → 在带外，自动剔除
+#   台阶/中央高地 0.2 m         0.084 m           → 覆盖（min 向下留 164 mm，
+#                                                   连带斜坡下沿一起入图）
+#   台阶          0.27 m        0.154 m           → 覆盖
+#   内部障碍      0.4 m         0.284 m           → 覆盖
+#   围墙顶        0.42 m        0.304 m           → max_height 0.45 覆盖（余量 146 mm）
+#
+# min_height -0.08：按场内最低结构（0.2 m 台阶/高地）向下放余量，从世界系
+# 约 0.036 m 起收集，斜坡与低边缘不会再被裁掉；地面 -0.116 仍被剔除。
+# 雷达按水平安装（sentry_description/config/frames.yaml 的 roll 置 0）：
+# -7°~+52° 视场内，低矮结构从约 1.5 m 距离起可见，围墙全距离可见。
+# range_min 0.6 m 裁掉雷达附近的转台、枪管自遮挡；range_max 与
+# sentry_slam.yaml 的 max_laser_range 保持一致。
+pointcloud_to_laserscan_slam:
+  ros__parameters:
+    target_frame: base_link
+    transform_tolerance: 0.05
+    min_height: -0.08
+    max_height: 0.45
+    angle_min: -3.14159       # 环视 360°
+    angle_max: 3.14159
+    angle_increment: 0.0087266463  # 0.5° 输出分箱
+    scan_time: 0.1            # Mid-360S 仿真 10 Hz
+    range_min: 0.6
+    range_max: 15.0
+    use_inf: true             # 没打到的方向填 inf，建图时保持未知
+    inf_epsilon: 1.0
