@@ -11,28 +11,43 @@
 发布话题：
   - /autoaim/gimbal_cmd   (rv_interfaces/msg/GimbalCmd)        : 发往云台串口桥的目标角与开火指令
   - /autoaim/target       (rv_interfaces/msg/ArmorTarget)      : 跨网线同步给 Nano-B 行为树的世界系敌情
+
+【本次优化要点】
+  1. IMU 四元数按图像 header 时间戳做 SLERP 时间对齐，不再拿“当前最新”姿态解算旧图；
+     多线程执行器让 200Hz 云台回调不被检测推理阻塞；
+  2. 检测关联从“画面中心最近”改为“EKF 预测装甲板位置马氏/欧氏最近”，
+     防止画面中心出现另一台车时把旧滤波器带偏；
+  3. 实测 state_age = 图像时间戳 → 当前 ROS 时间，显式传给火控做超前补偿；
+  4. 滤波器传入 PnP 测距与重投影误差，R 在线自适应；
+  5. KF 的 q/r/gate 参数全部从 YAML 注入，不再只传 max_lost_sec；
+  6. ArmorTarget 补齐 target_yaw_rad，locked/confidence 随丢帧衰减；
+  7. Web Monitor 增加 σ、NIS、IMU/图像时间差、拒收次数，便于现场定位。
 ================================================================================
 """
 import math
 import os
 from pathlib import Path
+import threading
 import time
-from typing import Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
 from sensor_msgs.msg import Image
 
 from rv_autoaim.ballistics.projectile_solver import ProjectileSolver
+from rv_autoaim.detectors.base_detector import ArmorDetection
 from rv_autoaim.detectors.yolo_detector import YoloArmorDetector
 from rv_autoaim.monitor.web_monitor import WebDebugMonitor
-from rv_autoaim.pnp.pose_solver import ArmorPose3D, ArmorPoseSolver
+from rv_autoaim.pnp.pose_solver import ArmorPose3D, ArmorPoseSolver, slerp_quat, wrap_pi
 from rv_autoaim.solver.aim_and_fire_solver import TraditionalAimSolver, VisionCtrlDirective
 from rv_autoaim.trackers.kalman_cv import KalmanCV3D
-from rv_autoaim.trackers.robot_ekf import RobotSpinEKF
+from rv_autoaim.trackers.robot_ekf import RobotSpinEKF, wrap_rad
 from rv_interfaces.msg import ArmorTarget, GimbalCmd, GimbalState, SentryVisionCtrl
 
 
@@ -129,15 +144,29 @@ class AutoaimNode(Node):
         self.declare_parameter("tracker.max_lost_sec", 0.35)
         self.declare_parameter("tracker.armor_num", 4)
         self.declare_parameter("tracker.default_radius_m", 0.25)
+        self.declare_parameter("tracker.odd_radius_ratio", 1.0)
         self.declare_parameter("tracker.min_radius_m", 0.18)
         self.declare_parameter("tracker.max_radius_m", 0.36)
         self.declare_parameter("tracker.q_pos", 0.05)
         self.declare_parameter("tracker.q_vel", 8.0)
         self.declare_parameter("tracker.q_yaw", 0.08)
-        self.declare_parameter("tracker.q_vyaw", 25.0)
+        self.declare_parameter("tracker.q_vyaw", 60.0)
         self.declare_parameter("tracker.q_radius", 0.001)
         self.declare_parameter("tracker.r_xyz", 0.0025)
         self.declare_parameter("tracker.r_yaw", 0.02)
+        self.declare_parameter("tracker.gate_chi2", 18.47)
+        self.declare_parameter("tracker.kf_gate_chi2", 16.27)
+        self.declare_parameter("tracker.reject_reset_count", 5)
+        self.declare_parameter("tracker.adaptive_q", True)
+        self.declare_parameter("tracker.q_scale_min", 1.0)
+        self.declare_parameter("tracker.q_scale_max", 4.0)
+        self.declare_parameter("tracker.max_yaw_rate_rad_s", 18.0)
+        self.declare_parameter("tracker.r_pixel_sigma_px", 1.0)
+        self.declare_parameter("tracker.r_xyz_max", 0.0625)
+        self.declare_parameter("tracker.r_yaw_max", 0.36)
+        self.declare_parameter("tracker.target_id_confirm_frames", 2)
+        self.declare_parameter("tracker.assoc_gate_m", 0.85)
+        self.declare_parameter("tracker.assoc_yaw_weight_m_per_rad", 0.15)
         self.declare_parameter("tracker.distance_weight", 60.0)
         self.declare_parameter("tracker.coasting_confidence", 0.6)
 
@@ -149,17 +178,27 @@ class AutoaimNode(Node):
         self.declare_parameter("ballistics.min_effective_normal_mps", 12.0)
         self.declare_parameter("ballistics.max_effective_range_m", 7.5)
 
-        self.declare_parameter("fire_control.pipeline_latency_sec", 0.018)
+        self.declare_parameter("fire_control.pipeline_latency_sec", 0.010)
         self.declare_parameter("fire_control.anti_top_omega_thresh_rad_s", 2.2)
         self.declare_parameter("fire_control.max_orient_angle_rad", 0.65)
         self.declare_parameter("fire_control.hit_window_scale", 0.75)
         self.declare_parameter("fire_control.pitch_window_rad", 0.030)
+        self.declare_parameter("fire_control.pitch_margin_rad", 0.003)
         self.declare_parameter("fire_control.command_deadband_rad", 0.0)
         self.declare_parameter("fire_control.default_patrol_scan_speed_rad_s", 1.4)
         self.declare_parameter("fire_control.patrol_pitch_rad", -0.06)
         self.declare_parameter("fire_control.hurt_pitch_rad", -0.05)
         self.declare_parameter("fire_control.min_tracked_frames", 2)
         self.declare_parameter("fire_control.max_fire_lost_sec", 0.05)
+        self.declare_parameter("fire_control.max_state_age_sec", 0.20)
+        self.declare_parameter("fire_control.min_fire_interval_sec", 0.11)
+        self.declare_parameter("fire_control.fire_window_frames", 2)
+        self.declare_parameter("fire_control.max_yaw_sigma_rad", 0.12)
+        self.declare_parameter("fire_control.max_aim_sigma_m", 0.12)
+        self.declare_parameter("fire_control.plate_switch_hysteresis_rad", 0.10)
+        self.declare_parameter("fire_control.spin_mode_hysteresis_rad_s", 0.25)
+        self.declare_parameter("fire_control.max_yaw_rate_ff_rad_s", 20.0)
+        self.declare_parameter("fire_control.use_gimbal_velocity_prediction", True)
 
         self.declare_parameter("web_monitor.enable", False)
         self.declare_parameter("web_monitor.host", "0.0.0.0")
@@ -169,9 +208,19 @@ class AutoaimNode(Node):
         default_self = str(self.get_parameter("default_self_color").value).lower()
         self._self_color_id = 1 if default_self == "red" else 2
         self._tracker_type = str(self.get_parameter("tracker.type").value).lower()
+        if self._tracker_type not in ("robot_ekf", "kalman_cv"):
+            self.get_logger().warn(
+                f"未知 tracker.type={self._tracker_type!r}，回退到 robot_ekf"
+            )
+            self._tracker_type = "robot_ekf"
+
         self._world_frame_id = str(self.get_parameter("world_frame_id").value)
         self._distance_weight = float(self.get_parameter("tracker.distance_weight").value)
         self._coasting_confidence = float(self.get_parameter("tracker.coasting_confidence").value)
+        self._assoc_gate_m = float(self.get_parameter("tracker.assoc_gate_m").value)
+        self._assoc_yaw_weight = float(
+            self.get_parameter("tracker.assoc_yaw_weight_m_per_rad").value
+        )
         self._default_patrol_scan_speed_rad_s = float(
             self.get_parameter("fire_control.default_patrol_scan_speed_rad_s").value
         )
@@ -193,8 +242,15 @@ class AutoaimNode(Node):
         armor_w = float(self.get_parameter("geometry.small_armor_width_m").value)
         armor_h = float(self.get_parameter("geometry.small_armor_height_m").value)
         armor_pitch = float(self.get_parameter("geometry.armor_pitch_rad").value)
+        camera_matrix = (
+            np.asarray(self.get_parameter("geometry.camera_matrix").value, dtype=np.float64)
+            .reshape(3, 3)
+        )
+        self._camera_matrix = camera_matrix
+        self._focal_length_px = float(camera_matrix[0, 0])
+
         self.pose_solver = ArmorPoseSolver(
-            camera_matrix=self.get_parameter("geometry.camera_matrix").value,
+            camera_matrix=camera_matrix,
             dist_coeffs=self.get_parameter("geometry.dist_coeffs").value,
             cam_in_gimbal_flu_m=self.get_parameter("geometry.cam_in_gimbal_flu_m").value,
             small_armor_width_m=armor_w,
@@ -206,6 +262,7 @@ class AutoaimNode(Node):
         self.ekf = RobotSpinEKF(
             armor_num=int(self.get_parameter("tracker.armor_num").value),
             default_radius_m=float(self.get_parameter("tracker.default_radius_m").value),
+            odd_radius_ratio=float(self.get_parameter("tracker.odd_radius_ratio").value),
             min_radius_m=float(self.get_parameter("tracker.min_radius_m").value),
             max_radius_m=float(self.get_parameter("tracker.max_radius_m").value),
             max_lost_sec=max_lost,
@@ -216,8 +273,36 @@ class AutoaimNode(Node):
             q_radius=float(self.get_parameter("tracker.q_radius").value),
             r_xyz=float(self.get_parameter("tracker.r_xyz").value),
             r_yaw=float(self.get_parameter("tracker.r_yaw").value),
+            gate_chi2=float(self.get_parameter("tracker.gate_chi2").value),
+            reject_reset_count=int(self.get_parameter("tracker.reject_reset_count").value),
+            adaptive_q=bool(self.get_parameter("tracker.adaptive_q").value),
+            q_scale_min=float(self.get_parameter("tracker.q_scale_min").value),
+            q_scale_max=float(self.get_parameter("tracker.q_scale_max").value),
+            max_yaw_rate_rad_s=float(self.get_parameter("tracker.max_yaw_rate_rad_s").value),
+            r_pixel_sigma_px=float(self.get_parameter("tracker.r_pixel_sigma_px").value),
+            focal_length_px=self._focal_length_px,
+            armor_width_m=armor_w,
+            r_xyz_max=float(self.get_parameter("tracker.r_xyz_max").value),
+            r_yaw_max=float(self.get_parameter("tracker.r_yaw_max").value),
+            target_id_confirm_frames=int(
+                self.get_parameter("tracker.target_id_confirm_frames").value
+            ),
         )
-        self.kf_cv = KalmanCV3D(max_lost_sec=max_lost)
+        self.kf_cv = KalmanCV3D(
+            q_pos=float(self.get_parameter("tracker.q_pos").value),
+            q_vel=float(self.get_parameter("tracker.q_vel").value),
+            r_xyz=float(self.get_parameter("tracker.r_xyz").value),
+            max_lost_sec=max_lost,
+            gate_chi2=float(self.get_parameter("tracker.kf_gate_chi2").value),
+            reject_reset_count=int(self.get_parameter("tracker.reject_reset_count").value),
+            adaptive_q=bool(self.get_parameter("tracker.adaptive_q").value),
+            q_scale_min=float(self.get_parameter("tracker.q_scale_min").value),
+            q_scale_max=float(self.get_parameter("tracker.q_scale_max").value),
+            r_pixel_sigma_px=float(self.get_parameter("tracker.r_pixel_sigma_px").value),
+            focal_length_px=self._focal_length_px,
+            armor_width_m=armor_w,
+            r_xyz_max=float(self.get_parameter("tracker.r_xyz_max").value),
+        )
 
         self.projectile = ProjectileSolver(
             bullet_speed_default_mps=float(self.get_parameter("ballistics.bullet_speed_default_mps").value),
@@ -226,12 +311,15 @@ class AutoaimNode(Node):
             air_drag_coeff=float(self.get_parameter("ballistics.air_drag_coeff").value),
             gravity_mps2=float(self.get_parameter("ballistics.gravity_mps2").value),
             muzzle_in_gimbal_flu_m=self.get_parameter("geometry.muzzle_in_gimbal_flu_m").value,
-            min_effective_normal_mps=float(self.get_parameter("ballistics.min_effective_normal_mps").value),
+            min_effective_normal_mps=float(
+                self.get_parameter("ballistics.min_effective_normal_mps").value
+            ),
         )
 
         self.aim_solver = TraditionalAimSolver(
             projectile_solver=self.projectile,
             small_armor_width_m=armor_w,
+            small_armor_height_m=armor_h,
             pipeline_latency_sec=float(self.get_parameter("fire_control.pipeline_latency_sec").value),
             anti_top_omega_thresh_rad_s=float(
                 self.get_parameter("fire_control.anti_top_omega_thresh_rad_s").value
@@ -239,6 +327,7 @@ class AutoaimNode(Node):
             max_orient_angle_rad=float(self.get_parameter("fire_control.max_orient_angle_rad").value),
             hit_window_scale=float(self.get_parameter("fire_control.hit_window_scale").value),
             pitch_window_rad=float(self.get_parameter("fire_control.pitch_window_rad").value),
+            pitch_margin_rad=float(self.get_parameter("fire_control.pitch_margin_rad").value),
             max_effective_range_m=float(self.get_parameter("ballistics.max_effective_range_m").value),
             yaw_zero_bias_rad=float(self.get_parameter("geometry.yaw_zero_bias_rad").value),
             pitch_zero_bias_rad=float(self.get_parameter("geometry.pitch_zero_bias_rad").value),
@@ -249,6 +338,25 @@ class AutoaimNode(Node):
             hurt_pitch_rad=float(self.get_parameter("fire_control.hurt_pitch_rad").value),
             min_tracked_frames=int(self.get_parameter("fire_control.min_tracked_frames").value),
             max_fire_lost_sec=float(self.get_parameter("fire_control.max_fire_lost_sec").value),
+            max_state_age_sec=float(self.get_parameter("fire_control.max_state_age_sec").value),
+            min_fire_interval_sec=float(
+                self.get_parameter("fire_control.min_fire_interval_sec").value
+            ),
+            fire_window_frames=int(self.get_parameter("fire_control.fire_window_frames").value),
+            max_yaw_sigma_rad=float(self.get_parameter("fire_control.max_yaw_sigma_rad").value),
+            max_aim_sigma_m=float(self.get_parameter("fire_control.max_aim_sigma_m").value),
+            plate_switch_hysteresis_rad=float(
+                self.get_parameter("fire_control.plate_switch_hysteresis_rad").value
+            ),
+            spin_mode_hysteresis_rad_s=float(
+                self.get_parameter("fire_control.spin_mode_hysteresis_rad_s").value
+            ),
+            max_yaw_rate_ff_rad_s=float(
+                self.get_parameter("fire_control.max_yaw_rate_ff_rad_s").value
+            ),
+            use_gimbal_velocity_prediction=bool(
+                self.get_parameter("fire_control.use_gimbal_velocity_prediction").value
+            ),
         )
 
         self.monitor = WebDebugMonitor(
@@ -260,9 +368,17 @@ class AutoaimNode(Node):
         self.monitor.start()
 
         # 运行时状态缓存
-        self._imu_quat = [0.0, 0.0, 0.0, 1.0]
+        self._imu_lock = threading.Lock()
+        self._imu_buffer: List[Tuple[float, np.ndarray]] = []
+        self._latest_quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        self._latest_imu_stamp = 0.0
         self._current_yaw_rad = 0.0
         self._current_pitch_rad = 0.0
+        self._current_yaw_vel_rad_s = 0.0
+        self._current_pitch_vel_rad_s = 0.0
+        self._last_imu_age_sec = 0.0
+        self._last_state_age_sec = 0.0
+
         self._directive = VisionCtrlDirective(scan_speed_rad_s=self._default_patrol_scan_speed_rad_s)
         self._last_frame_mono: Optional[float] = None
         self._last_frame_stamp: Optional[float] = None
@@ -282,22 +398,100 @@ class AutoaimNode(Node):
         self._cmd_pub = self.create_publisher(GimbalCmd, gimbal_cmd_topic, sensor_qos)
         self._target_pub = self.create_publisher(ArmorTarget, target_topic, 10)
 
-        self.create_subscription(GimbalState, gimbal_state_topic, self._on_gimbal_state, sensor_qos)
+        # 图像回调串行化（保护 EKF），云台回调可并发执行（200Hz 不被推理阻塞）
+        self._image_cb_group = MutuallyExclusiveCallbackGroup()
+        self._imu_cb_group = ReentrantCallbackGroup()
+        self.create_subscription(
+            GimbalState,
+            gimbal_state_topic,
+            self._on_gimbal_state,
+            sensor_qos,
+            callback_group=self._imu_cb_group,
+        )
         self.create_subscription(SentryVisionCtrl, vision_ctrl_topic, self._on_vision_ctrl, 10)
-        self.create_subscription(Image, image_raw_topic, self._on_image, sensor_qos)
+        self.create_subscription(
+            Image,
+            image_raw_topic,
+            self._on_image,
+            sensor_qos,
+            callback_group=self._image_cb_group,
+        )
 
         self.get_logger().info(
             f"AutoaimNode ready | detector={self.detector.active_backend} | tracker={self._tracker_type} | "
-            f"v0={self.projectile.bullet_speed_mps:.1f}m/s"
+            f"v0={self.projectile.bullet_speed_mps:.1f}m/s | f={self._focal_length_px:.1f}px"
         )
+
+    # ------------------------------------------------------------------
+    # 传感器输入
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _stamp_to_sec(stamp) -> float:
+        return float(stamp.sec) + float(stamp.nanosec) * 1e-9
 
     def _on_gimbal_state(self, msg: GimbalState) -> None:
         if msg.robot_color in (GimbalState.COLOR_RED, GimbalState.COLOR_BLUE):
             self._self_color_id = int(msg.robot_color)
-        self._imu_quat = [float(v) for v in msg.imu_quat]
+
+        quat = np.asarray([float(v) for v in msg.imu_quat], dtype=np.float64).reshape(4)
+        norm = float(np.linalg.norm(quat))
+        if not np.all(np.isfinite(quat)) or norm < 1e-9:
+            quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        else:
+            quat = quat / norm
+
+        stamp = self._stamp_to_sec(msg.header.stamp)
+        if not math.isfinite(stamp) or stamp <= 0.0:
+            stamp = self.get_clock().now().nanoseconds * 1e-9
+
+        with self._imu_lock:
+            if self._imu_buffer and stamp < self._imu_buffer[-1][0]:
+                # 乱序旧包直接丢弃，避免把时间轴拉回过去
+                pass
+            else:
+                if self._imu_buffer and abs(stamp - self._imu_buffer[-1][0]) < 1e-9:
+                    self._imu_buffer[-1] = (stamp, quat)
+                else:
+                    self._imu_buffer.append((stamp, quat))
+                if len(self._imu_buffer) > 256:
+                    del self._imu_buffer[:-256]
+            self._latest_quat = quat
+            self._latest_imu_stamp = stamp
+
         self._current_yaw_rad = float(msg.yaw_imu_rad)
         self._current_pitch_rad = float(msg.pitch_imu_rad)
+        self._current_yaw_vel_rad_s = float(msg.yaw_vel_rad_s)
+        self._current_pitch_vel_rad_s = float(msg.pitch_vel_rad_s)
         self.projectile.update_measured_speed(float(msg.bullet_speed_mps))
+
+    def _quat_at(self, stamp_sec: float) -> Tuple[np.ndarray, float]:
+        """按图像时间戳插值云台姿态；返回 (quat_xyzw, 时间差绝对值 s)。"""
+        with self._imu_lock:
+            buf = list(self._imu_buffer)
+            latest = self._latest_quat.copy()
+
+        if not buf:
+            return latest, 0.0
+        if not math.isfinite(stamp_sec) or stamp_sec <= 0.0:
+            return latest, 0.0
+        if stamp_sec <= buf[0][0]:
+            return buf[0][1].copy(), float(buf[0][0] - stamp_sec)
+        if stamp_sec >= buf[-1][0]:
+            return buf[-1][1].copy(), float(stamp_sec - buf[-1][0])
+
+        lo, hi = 0, len(buf) - 1
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if buf[mid][0] <= stamp_sec:
+                lo = mid
+            else:
+                hi = mid
+        t0, q0 = buf[lo]
+        t1, q1 = buf[hi]
+        if t1 - t0 <= 1e-9:
+            return q1.copy(), 0.0
+        alpha = (stamp_sec - t0) / (t1 - t0)
+        return slerp_quat(q0, q1, alpha), 0.5 * float(t1 - t0)
 
     def _on_vision_ctrl(self, msg: SentryVisionCtrl) -> None:
         raw_scan_speed = float(msg.scan_speed_rad_s)
@@ -322,7 +516,7 @@ class AutoaimNode(Node):
         mono_dt = 0.01 if self._last_frame_mono is None else (now_mono - self._last_frame_mono)
         self._last_frame_mono = now_mono
 
-        stamp_sec = float(msg.header.stamp.sec) + float(msg.header.stamp.nanosec) * 1e-9
+        stamp_sec = self._stamp_to_sec(msg.header.stamp)
         if math.isfinite(stamp_sec) and stamp_sec > 0.0:
             if self._last_frame_stamp is None:
                 raw_dt = mono_dt
@@ -339,61 +533,205 @@ class AutoaimNode(Node):
 
         return min(0.2, max(1e-4, raw_dt))
 
+    # ------------------------------------------------------------------
+    # 目标关联
+    # ------------------------------------------------------------------
+    def _build_pose_candidates(
+        self, detections: List[ArmorDetection], imu_quat: np.ndarray
+    ) -> List[Tuple[ArmorDetection, ArmorPose3D]]:
+        yaw_prior: Optional[float] = None
+        yaw_period = 0.0
+        yaw_weight = 0.0
+        if self._tracker_type != "kalman_cv" and self.ekf.initialized:
+            yaw_prior = self.ekf.reference_yaw_rad
+            yaw_period = 2.0 * math.pi / float(self.ekf.armor_num)
+            yaw_weight = 12.0  # px/rad：与重投影误差同量级，避免压过几何残差
+
+        candidates: List[Tuple[ArmorDetection, ArmorPose3D]] = []
+        for det in detections:
+            pose = self.pose_solver.solve(
+                det.corners_px,
+                imu_quat,
+                yaw_prior_rad=yaw_prior,
+                yaw_prior_period_rad=yaw_period,
+                yaw_prior_weight=yaw_weight,
+            )
+            if pose is not None:
+                candidates.append((det, pose))
+        return candidates
+
+    @staticmethod
+    def _fallback_score(det: ArmorDetection, pose: ArmorPose3D, img_center: np.ndarray, dist_weight: float) -> float:
+        px_dist = float(np.linalg.norm(det.center_px - img_center))
+        return px_dist + dist_weight * pose.distance_m
+
+    def _select_candidate(
+        self,
+        candidates: List[Tuple[ArmorDetection, ArmorPose3D]],
+        img_center: np.ndarray,
+    ) -> Tuple[Optional[ArmorDetection], Optional[ArmorPose3D]]:
+        """优先关联到当前滤波预测位置；丢失一段时间后才允许换新目标。"""
+        if not candidates:
+            return None, None
+
+        if self._tracker_type == "kalman_cv":
+            if self.kf_cv.initialized:
+                pred = self.kf_cv.predict_position_ahead(0.0)
+                best = None
+                best_assoc = float("inf")
+                for det, pose in candidates:
+                    assoc = float(np.linalg.norm(pose.pos_world_m - pred))
+                    if assoc < best_assoc:
+                        best_assoc = assoc
+                        best = (det, pose)
+                if best is not None and best_assoc <= self._assoc_gate_m:
+                    return best
+                if self.kf_cv.lost_sec < 0.05:
+                    return None, None
+        else:
+            if self.ekf.initialized:
+                plates = self.ekf.predict_armors_at(0.0)
+                current_id = int(self.ekf.target_id)
+                best_same = None
+                best_same_assoc = float("inf")
+                best_new = None
+                best_new_score = float("inf")
+                for det, pose in candidates:
+                    if int(det.robot_id) == current_id:
+                        assoc = float("inf")
+                        for plate in plates:
+                            d_xyz = float(np.linalg.norm(pose.pos_world_m - plate.pos_world_m))
+                            d_yaw = abs(wrap_pi(pose.armor_yaw_world_rad - plate.yaw_world_rad))
+                            assoc = min(assoc, d_xyz + self._assoc_yaw_weight * d_yaw)
+                        if assoc < best_same_assoc:
+                            best_same_assoc = assoc
+                            best_same = (det, pose)
+                    score = self._fallback_score(det, pose, img_center, self._distance_weight)
+                    if score < best_new_score:
+                        best_new_score = score
+                        best_new = (det, pose)
+
+                if best_same is not None and best_same_assoc <= self._assoc_gate_m:
+                    return best_same
+                # 旧目标连续缺失超过 ~2 帧，才允许锁定新目标；否则先惯性滑行
+                if best_new is not None and self.ekf.lost_sec >= 0.05:
+                    return best_new
+                return None, None
+
+        # 尚未初始化 / 已超时重置：按画面中心 + 距离优先搜索
+        best = min(
+            candidates,
+            key=lambda item: self._fallback_score(
+                item[0], item[1], img_center, self._distance_weight
+            ),
+        )
+        return best
+
+    def _tracker_lost_sec(self) -> float:
+        if self._tracker_type == "kalman_cv":
+            return float(self.kf_cv.lost_sec)
+        return float(self.ekf.lost_sec)
+
+    def _tracker_center_sigma(self) -> float:
+        if self._tracker_type == "kalman_cv":
+            return float(self.kf_cv.center_sigma_at(0.0))
+        return float(self.ekf.center_sigma_at(0.0))
+
+    def _tracker_diagnostics(self) -> Tuple[float, int]:
+        if self._tracker_type == "kalman_cv":
+            return float(self.kf_cv.last_nis), int(self.kf_cv.rejected_measurements)
+        return float(self.ekf.last_nis), int(self.ekf.rejected_measurements)
+
+    # ------------------------------------------------------------------
+    # 主循环
+    # ------------------------------------------------------------------
     def _on_image(self, msg: Image) -> None:
         t0 = time.perf_counter()
         dt = self._compute_frame_dt(msg, t0)
         inst_fps = 1.0 / dt
         self._fps_ema = inst_fps if self._fps_ema <= 0.0 else (0.9 * self._fps_ema + 0.1 * inst_fps)
 
+        image_stamp = self._stamp_to_sec(msg.header.stamp)
+        now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
+        if image_stamp > 0.0 and 0.0 <= (now_ros_sec - image_stamp) <= 1.0:
+            state_age = float(now_ros_sec - image_stamp)
+        else:
+            state_age = 0.0
+
+        imu_quat, imu_age = self._quat_at(image_stamp)
+        self._last_imu_age_sec = imu_age
+        self._last_state_age_sec = state_age
+
         frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
         enemy_color_id = 2 if self._self_color_id == 1 else 1
 
         detections = self.detector.detect(frame, enemy_color_id=enemy_color_id)
+        candidates = self._build_pose_candidates(detections, imu_quat)
 
-        # 选择距画面中心最近的高优先级目标做四点 IPPE PnP
         img_center = np.array([msg.width * 0.5, msg.height * 0.5], dtype=np.float64)
-        best_det = None
-        best_pose: Optional[ArmorPose3D] = None
-        best_score = float("inf")
+        best_det, best_pose = self._select_candidate(candidates, img_center)
 
-        for det in detections:
-            pose = self.pose_solver.solve(det.corners_px, self._imu_quat)
-            if pose is None:
-                continue
-            px_dist = float(np.linalg.norm(det.center_px - img_center))
-            score = px_dist + self._distance_weight * pose.distance_m
-            if score < best_score:
-                best_score = score
-                best_det = det
-                best_pose = pose
-
-        # 更新 3D 状态跟踪器并计算弹道火控输出
+        # 更新 3D 状态跟踪器
         if self._tracker_type == "kalman_cv":
-            self.kf_cv.update(best_pose.pos_world_m if best_pose is not None else None, dt)
+            self.kf_cv.update(
+                best_pose.pos_world_m if best_pose is not None else None,
+                dt,
+                distance_m=best_pose.distance_m if best_pose is not None else None,
+                reproj_error_px=best_pose.reproj_error_px if best_pose is not None else 0.0,
+            )
             out = self.aim_solver.solve_cv(
-                self.kf_cv, self._current_yaw_rad, self._current_pitch_rad, t0, self._directive
+                self.kf_cv,
+                self._current_yaw_rad,
+                self._current_pitch_rad,
+                t0,
+                self._directive,
+                state_age_sec=state_age,
+                current_yaw_vel_rad_s=self._current_yaw_vel_rad_s,
+                current_pitch_vel_rad_s=self._current_pitch_vel_rad_s,
             )
             center_world = self.kf_cv.position
             vel_world = self.kf_cv.velocity
             omega = 0.0
             radius = 0.0
+            target_yaw = 0.0
+            tracker_target_id = 0
         else:
             self.ekf.update(
                 best_pose.pos_world_m if best_pose is not None else None,
                 best_pose.armor_yaw_world_rad if best_pose is not None else None,
                 dt,
-                target_id=(best_det.robot_id if best_det is not None else 3),
+                target_id=(
+                    int(best_det.robot_id)
+                    if best_det is not None
+                    else (int(self.ekf.target_id) if self.ekf.initialized else 3)
+                ),
+                distance_m=best_pose.distance_m if best_pose is not None else None,
+                reproj_error_px=best_pose.reproj_error_px if best_pose is not None else 0.0,
             )
             out = self.aim_solver.solve_ekf(
-                self.ekf, self._current_yaw_rad, self._current_pitch_rad, t0, self._directive
+                self.ekf,
+                self._current_yaw_rad,
+                self._current_pitch_rad,
+                t0,
+                self._directive,
+                state_age_sec=state_age,
+                current_yaw_vel_rad_s=self._current_yaw_vel_rad_s,
+                current_pitch_vel_rad_s=self._current_pitch_vel_rad_s,
             )
             center_world = self.ekf.center_position
             vel_world = self.ekf.center_velocity
             omega = self.ekf.v_yaw_rad_s
-            radius = self.ekf.radius_m
+            radius = self.ekf.mean_radius_m
+            target_yaw = self.ekf.current_plate_yaw_rad if self.ekf.initialized else 0.0
+            tracker_target_id = int(self.ekf.target_id) if self.ekf.initialized else 0
 
         now_ros = self.get_clock().now().to_msg()
-        target_id = best_det.robot_id if best_det is not None else (self.ekf.target_id if out.tracking else 0)
+        target_id = (
+            int(best_det.robot_id)
+            if best_det is not None
+            else (tracker_target_id if out.tracking else 0)
+        )
+        lost_sec = self._tracker_lost_sec()
 
         # 1. 发布云台控制消息 GimbalCmd
         cmd_msg = GimbalCmd()
@@ -407,14 +745,14 @@ class AutoaimNode(Node):
         cmd_msg.fire = int(out.fire)
         cmd_msg.target_id = int(target_id)
         cmd_msg.target_distance_m = float(out.distance_m)
-        cmd_msg.source_timestamp = float(t0)
+        cmd_msg.source_timestamp = float(image_stamp if image_stamp > 0.0 else t0)
         self._cmd_pub.publish(cmd_msg)
 
         # 2. 发布跨网线敌情状态消息 ArmorTarget (供 Nano-B 行为树决策读取)
         tgt_msg = ArmorTarget()
         tgt_msg.header.stamp = now_ros
         tgt_msg.header.frame_id = self._world_frame_id
-        tgt_msg.locked = bool(out.tracking)
+        tgt_msg.locked = bool(out.tracking and lost_sec < 0.10)
         tgt_msg.target_id = int(target_id)
         tgt_msg.armor_color = int(enemy_color_id)
         if out.tracking:
@@ -424,26 +762,31 @@ class AutoaimNode(Node):
             tgt_msg.velocity_world.x = float(vel_world[0])
             tgt_msg.velocity_world.y = float(vel_world[1])
             tgt_msg.velocity_world.z = float(vel_world[2])
+            tgt_msg.target_yaw_rad = float(wrap_rad(target_yaw))
             tgt_msg.target_v_yaw_rad_s = float(omega)
             tgt_msg.radius_m = float(radius)
             tgt_msg.distance_m = float(out.distance_m)
-            tgt_msg.confidence = (
-                float(best_det.confidence) if best_det is not None else self._coasting_confidence
-            )
+            if best_det is not None:
+                tgt_msg.confidence = float(best_det.confidence)
+            else:
+                tgt_msg.confidence = float(
+                    max(0.0, self._coasting_confidence * math.exp(-lost_sec / 0.15))
+                )
         self._target_pub.publish(tgt_msg)
 
         # 3. 可选渲染 Web Monitor 调试流
         if self.monitor.enable:
             c_px = (
-                self.pose_solver.project_world_point_to_pixel(center_world, self._imu_quat)
+                self.pose_solver.project_world_point_to_pixel(center_world, imu_quat)
                 if out.tracking
                 else None
             )
             a_px = (
-                self.pose_solver.project_world_point_to_pixel(out.aim_point_world_m, self._imu_quat)
+                self.pose_solver.project_world_point_to_pixel(out.aim_point_world_m, imu_quat)
                 if out.aim_point_world_m is not None
                 else None
             )
+            nis, rejected = self._tracker_diagnostics()
             self.monitor.render_and_push(
                 bgr_frame=frame,
                 detections=detections,
@@ -454,17 +797,26 @@ class AutoaimNode(Node):
                 bullet_speed_mps=self.projectile.bullet_speed_mps,
                 fire=out.fire,
                 fps=self._fps_ema,
+                tracker_sigma_m=self._tracker_center_sigma(),
+                yaw_sigma_rad=float(out.yaw_sigma_rad),
+                nis=nis,
+                rejected=rejected,
+                imu_age_ms=self._last_imu_age_sec * 1000.0,
+                state_age_ms=self._last_state_age_sec * 1000.0,
             )
 
 
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = AutoaimNode()
+    executor = MultiThreadedExecutor(num_threads=2)
+    executor.add_node(node)
     try:
-        rclpy.spin(node)
+        executor.spin()
     except KeyboardInterrupt:
         pass
     finally:
+        executor.shutdown()
         node.destroy_node()
         rclpy.try_shutdown()
 

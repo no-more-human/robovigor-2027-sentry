@@ -43,3 +43,8 @@ jobs:
               print("\n".join(bad), file=sys.stderr)
               sys.exit(1)
           EOF
+
+      - name: "[3] Pure-NumPy tracker & fire-control unit tests"
+        run: |
+          python3 -m pip install --quiet --user numpy
+          python3 -m unittest discover -s src/rv_autoaim/test -v

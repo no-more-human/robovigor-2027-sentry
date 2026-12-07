@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""rv_autoaim 传统自瞄核心算法包导出入口。"""
-from rv_autoaim.ballistics.projectile_solver import BallisticSolution, ProjectileSolver
-from rv_autoaim.detectors.base_detector import ArmorDetection, BaseArmorDetector
-from rv_autoaim.pnp.pose_solver import ArmorPose3D, ArmorPoseSolver
-from rv_autoaim.solver.aim_and_fire_solver import AimControlOutput, TraditionalAimSolver
-from rv_autoaim.trackers.kalman_cv import KalmanCV3D
-from rv_autoaim.trackers.robot_ekf import RobotSpinEKF
+"""rv_autoaim 传统自瞄核心算法包导出入口。
+
+采用 PEP 562 惰性导出：`import rv_autoaim.trackers.robot_ekf` 不会连带导入 OpenCV /
+rclpy / Flask，便于在 PC 上单独跑纯 NumPy 滤波器单元测试；`from rv_autoaim import
+RobotSpinEKF` 仍然保持原有用法。
+"""
+from importlib import import_module
+from typing import Any
 
 __all__ = [
     "ArmorDetection",
@@ -19,3 +20,26 @@ __all__ = [
     "AimControlOutput",
     "TraditionalAimSolver",
 ]
+
+_EXPORTS = {
+    "ArmorDetection": ("rv_autoaim.detectors.base_detector", "ArmorDetection"),
+    "BaseArmorDetector": ("rv_autoaim.detectors.base_detector", "BaseArmorDetector"),
+    "ArmorPose3D": ("rv_autoaim.pnp.pose_solver", "ArmorPose3D"),
+    "ArmorPoseSolver": ("rv_autoaim.pnp.pose_solver", "ArmorPoseSolver"),
+    "KalmanCV3D": ("rv_autoaim.trackers.kalman_cv", "KalmanCV3D"),
+    "RobotSpinEKF": ("rv_autoaim.trackers.robot_ekf", "RobotSpinEKF"),
+    "BallisticSolution": ("rv_autoaim.ballistics.projectile_solver", "BallisticSolution"),
+    "ProjectileSolver": ("rv_autoaim.ballistics.projectile_solver", "ProjectileSolver"),
+    "AimControlOutput": ("rv_autoaim.solver.aim_and_fire_solver", "AimControlOutput"),
+    "TraditionalAimSolver": ("rv_autoaim.solver.aim_and_fire_solver", "TraditionalAimSolver"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
