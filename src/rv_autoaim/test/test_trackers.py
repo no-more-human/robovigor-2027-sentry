@@ -255,7 +255,124 @@ class TestRobotSpinEKF(unittest.TestCase):
         self.assertEqual(ekf.target_switches, 1)
         self.assertLess(float(np.linalg.norm(ekf.center_position[:2] - b)), 0.10)
 
-    def test_occlusion_coasts_then_recovers(self) -> None:
+    def test_target_id_confirmation_requires_same_candidate(self) -> None:
+        rng = np.random.default_rng(73)
+        ekf = _make_ekf()
+        center = np.array([5.0, 0.0])
+        theta = math.pi
+        for _ in range(60):
+            pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+            z, zyaw = _noisy(pos, yaw, rng)
+            ekf.update(z, zyaw, 0.01, target_id=3)
+
+        for candidate_id in (7, 1, 7):
+            pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+            z, zyaw = _noisy(pos, yaw, rng)
+            ekf.update(z, zyaw, 0.01, target_id=candidate_id)
+        self.assertEqual(ekf.target_id, 3)
+        self.assertEqual(ekf.target_switches, 0)
+
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        z, zyaw = _noisy(pos, yaw, rng)
+        ekf.update(z, zyaw, 0.01, target_id=7)
+        self.assertEqual(ekf.target_id, 7)
+        self.assertEqual(ekf.target_switches, 1)
+
+    def test_target_id_confirmation_resets_on_missing(self) -> None:
+        rng = np.random.default_rng(74)
+        ekf = _make_ekf()
+        center = np.array([5.0, 0.0])
+        theta = math.pi
+        for _ in range(40):
+            pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+            z, zyaw = _noisy(pos, yaw, rng)
+            ekf.update(z, zyaw, 0.01, target_id=3)
+
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        z, zyaw = _noisy(pos, yaw, rng)
+        ekf.update(z, zyaw, 0.01, target_id=7)
+        ekf.update(None, None, 0.01, target_id=7)
+        ekf.update(z, zyaw, 0.01, target_id=7)
+        self.assertEqual(ekf.target_id, 3)
+
+        ekf.update(z, zyaw, 0.01, target_id=7)
+        self.assertEqual(ekf.target_id, 7)
+        self.assertEqual(ekf.target_switches, 1)
+
+    def test_target_id_alternating_does_not_switch(self) -> None:
+        rng = np.random.default_rng(75)
+        ekf = _make_ekf()
+        center = np.array([5.0, 0.0])
+        theta = math.pi
+        for _ in range(40):
+            pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+            z, zyaw = _noisy(pos, yaw, rng)
+            ekf.update(z, zyaw, 0.01, target_id=3)
+
+        for candidate_id in (7, 1, 7, 1):
+            pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+            z, zyaw = _noisy(pos, yaw, rng)
+            ekf.update(z, zyaw, 0.01, target_id=candidate_id)
+        self.assertEqual(ekf.target_id, 3)
+        self.assertEqual(ekf.target_switches, 0)
+
+    def test_omega_init_uses_elapsed_time_across_short_gap(self) -> None:
+        ekf = _make_ekf()
+        center = np.array([4.0, 0.0])
+        theta = math.pi
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        ekf.update(pos, yaw, 0.01, target_id=3, distance_m=4.0)
+
+        ekf.update(None, None, 0.01, target_id=3)
+        ekf.update(None, None, 0.01, target_id=3)
+        theta += 0.04
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        ekf.update(pos, yaw, 0.02, target_id=3, distance_m=4.0)
+
+        # 累计时间 0.02 + 0.02 = 0.04 s；若误用当前 dt=0.02 会得到 2 rad/s
+        self.assertLess(abs(ekf.v_yaw_rad_s - 1.0), 0.6)
+        self.assertTrue(ekf._omega_initialized)
+
+    def test_omega_init_disabled_after_long_gap(self) -> None:
+        ekf = _make_ekf()
+        center = np.array([4.0, 0.0])
+        theta = math.pi
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        ekf.update(pos, yaw, 0.01, target_id=3, distance_m=4.0)
+
+        for _ in range(8):
+            ekf.update(None, None, 0.01, target_id=3)
+        theta += 0.05
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        ekf.update(pos, yaw, 0.02, target_id=3, distance_m=4.0)
+
+        # 0.10 s 超过半个换板相位跨度，禁止差分初始化，不能出现异常大角速度
+        self.assertLess(abs(ekf.v_yaw_rad_s), 2.0)
+        self.assertTrue(ekf._omega_initialized)
+
+    def test_omega_init_not_committed_on_gate_rejection(self) -> None:
+        ekf = _make_ekf()
+        center = np.array([4.0, 0.0])
+        theta = math.pi
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        ekf.update(pos, yaw, 0.01, target_id=3, distance_m=4.0)
+
+        theta += 0.02
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        z_bad = pos + np.array([1.5, -1.2, 0.4])
+        ekf.update(z_bad, yaw, 0.02, target_id=3, distance_m=4.0)
+        self.assertEqual(ekf.rejected_measurements, 1)
+        self.assertFalse(ekf._omega_initialized)
+        self.assertLess(abs(ekf.x[7]), 1e-9)
+        self.assertGreater(ekf.P[7, 7], 4.0)
+
+        theta += 0.02
+        pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+        ekf.update(pos, yaw, 0.02, target_id=3, distance_m=4.0)
+        self.assertTrue(ekf._omega_initialized)
+        self.assertLess(abs(ekf.v_yaw_rad_s - 1.0), 0.6)
+
+
         rng = np.random.default_rng(83)
         ekf = _make_ekf()
         center = np.array([4.2, 0.5])

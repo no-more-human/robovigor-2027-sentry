@@ -645,6 +645,17 @@ class AutoaimNode(Node):
     # ------------------------------------------------------------------
     # 主循环
     # ------------------------------------------------------------------
+    def _estimate_state_age_sec(self, image_stamp_sec: float) -> float:
+        """按当前 ROS 时钟估算“图像采集 → 当前时刻”的真实年龄（s）。
+
+        必须在检测 + PnP + 关联/跟踪器更新之后调用；否则 Nano 上十几到几十毫秒的
+        推理耗时不会被火控的超前量补偿，运动目标会打提前量不足。
+        """
+        now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
+        if image_stamp_sec > 0.0 and 0.0 <= (now_ros_sec - image_stamp_sec) <= 1.0:
+            return float(now_ros_sec - image_stamp_sec)
+        return 0.0
+
     def _on_image(self, msg: Image) -> None:
         t0 = time.perf_counter()
         dt = self._compute_frame_dt(msg, t0)
@@ -652,15 +663,9 @@ class AutoaimNode(Node):
         self._fps_ema = inst_fps if self._fps_ema <= 0.0 else (0.9 * self._fps_ema + 0.1 * inst_fps)
 
         image_stamp = self._stamp_to_sec(msg.header.stamp)
-        now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
-        if image_stamp > 0.0 and 0.0 <= (now_ros_sec - image_stamp) <= 1.0:
-            state_age = float(now_ros_sec - image_stamp)
-        else:
-            state_age = 0.0
 
         imu_quat, imu_age = self._quat_at(image_stamp)
         self._last_imu_age_sec = imu_age
-        self._last_state_age_sec = state_age
 
         frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
         enemy_color_id = 2 if self._self_color_id == 1 else 1
@@ -679,6 +684,26 @@ class AutoaimNode(Node):
                 distance_m=best_pose.distance_m if best_pose is not None else None,
                 reproj_error_px=best_pose.reproj_error_px if best_pose is not None else 0.0,
             )
+        else:
+            self.ekf.update(
+                best_pose.pos_world_m if best_pose is not None else None,
+                best_pose.armor_yaw_world_rad if best_pose is not None else None,
+                dt,
+                target_id=(
+                    int(best_det.robot_id)
+                    if best_det is not None
+                    else (int(self.ekf.target_id) if self.ekf.initialized else 3)
+                ),
+                distance_m=best_pose.distance_m if best_pose is not None else None,
+                reproj_error_px=best_pose.reproj_error_px if best_pose is not None else 0.0,
+            )
+
+        # 检测 + PnP + 跟踪器更新完成后再测图像年龄，火控才能补偿真实推理耗时
+        state_age = self._estimate_state_age_sec(image_stamp)
+        self._last_state_age_sec = state_age
+
+        # 计算火控输出
+        if self._tracker_type == "kalman_cv":
             out = self.aim_solver.solve_cv(
                 self.kf_cv,
                 self._current_yaw_rad,
@@ -696,18 +721,6 @@ class AutoaimNode(Node):
             target_yaw = 0.0
             tracker_target_id = 0
         else:
-            self.ekf.update(
-                best_pose.pos_world_m if best_pose is not None else None,
-                best_pose.armor_yaw_world_rad if best_pose is not None else None,
-                dt,
-                target_id=(
-                    int(best_det.robot_id)
-                    if best_det is not None
-                    else (int(self.ekf.target_id) if self.ekf.initialized else 3)
-                ),
-                distance_m=best_pose.distance_m if best_pose is not None else None,
-                reproj_error_px=best_pose.reproj_error_px if best_pose is not None else 0.0,
-            )
             out = self.aim_solver.solve_ekf(
                 self.ekf,
                 self._current_yaw_rad,

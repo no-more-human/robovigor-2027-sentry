@@ -36,12 +36,12 @@ rv_autoaim/
    - **思考方向**：思考如何利用装甲板已知的固定仰倾角几何约束或结合上一帧跟踪器状态来抑制姿态翻转。
 3. **反小陀螺跟踪与火控 (`trackers/robot_ekf.py` & `solver/`) —— 已完成第一轮卡尔曼优化**：
    - **已修**：换板从“θ 硬跳 ±90°”改为**连续相位 + 新息折叠到 ±45°**；半径拆成 r0/r1 状态；
-     删除物理上不存在的奇偶板高度差；加入 4 自由度马氏门限、目标 ID 确认、自适应 Q、
-     各向异性观测噪声 R、角速度第二帧初始化、协方差/数值卫生。
+     删除物理上不存在的奇偶板高度差；加入 4 自由度马氏门限、目标 ID 候选确认、自适应 Q、
+     各向异性观测噪声 R、角速度累计时间初始化（门限通过后提交）、协方差/数值卫生。
    - **已修**：节点按图像 header 时间戳 SLERP 对齐 200 Hz IMU，检测关联改为 EKF 预测位置，
      `state_age` 实测传入火控；火控加入距离自适应俯仰窗口、协方差门控、`r·ω` 前馈、
      选板/小陀螺迟滞与本地点射限频。
    - **仍待做**：世界系原点仍在云台（缺底盘平移补偿）、CT/CA IMM、多目标 filter bank、
      `rm_aim_sim` 共享内存桥接与实车延迟/半径标定。详见
      [`docs/kalman_optimization.md`](../../docs/kalman_optimization.md)。
-   - **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`，当前 18/18 通过。
+   - **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`，当前 23/23 通过。

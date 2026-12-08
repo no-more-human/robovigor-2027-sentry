@@ -1,7 +1,7 @@
 # 卡尔曼滤波优化记录与后续路线 (`docs/kalman_optimization.md`)
 
 > 适用范围：`src/rv_autoaim`（Nano-A 自瞄链路）
-> 状态：**代码已改完，纯 NumPy 单元测试 18/18 通过；尚未做实车/仿真闭环标定。**
+> 状态：**代码已改完，纯 NumPy 单元测试 23/23 通过；尚未做实车/仿真闭环标定。**
 > 最后更新：2026-12-07
 
 ---
@@ -16,10 +16,10 @@
 | 换板 | 选最近角度后 `θ += k·90°` 硬跳，并交换状态外的 `another_r` | 把 yaw 新息折叠到 `±step/2`，**θ 连续**；r0/r1 是正式状态，按板号选列 |
 | 奇偶板高度 | `dz_pair` 硬维护（物理上 2027 四板等高，属于错误建模） | 删除，统一 `zc` |
 | 野值 | 位置跳变 >1.2 m 或非有限就整机 `init_from_armor()` | 4 自由度马氏门限（`χ²=18.47`，99.9%），拒收 + `P*=1.05`；连续 5 帧才重建 |
-| 目标切换 | `target_id` 形参完全没用 | 连续 2 帧 ID 不同才重建；单帧分类抖动只滑行 |
+| 目标切换 | `target_id` 形参完全没用 | **同一候选 ID** 连续 2 帧有效观测才重建；候选 ID 改变或缺测帧都会清零确认计数 |
 | 观测噪声 R | 固定 5 cm / 8°，且用“到世界原点距离” | 由 `distance_m`、`reproj_error_px`、`f_px`、板宽在线构造，**径向/切向各向异性** |
 | 过程噪声 Q | 固定 | NIS（总新息 + yaw 通道）驱动，只允许放大到 1.0~4.0 倍，避免把 Q 压小造成滞后 |
-| 角速度初值 | 恒为 0，第一圈容易滑过 45° 锁错板 | 第二帧用相位差 `Δyaw/dt` 初始化 ω |
+| 角速度初值 | 恒为 0，第一圈容易滑过 45° 锁错板 | 用**两次有效观测之间的累计时间**算相位差；超过 `0.5·step/max_yaw_rate` 则禁用差分初始化；**马氏门限通过后才提交** ω/协方差 |
 | 数值 | `inv(S)`、P 不对称、θ 不归一化 | `solve` + 对称化 + Joseph + 兜底；θ 每步 wrap；半径/ω 物理夹紧 |
 | 诊断 | 无 | `last_nis`、`last_nis_yaw`、`last_gate_d2`、`last_plate_index`、`rejected_measurements`、`target_switches`、`q_scale` |
 | 不确定度 | 不对外 | `predict_center_covariance()`、`center_sigma_at()`、`yaw_sigma_at()` |
@@ -56,8 +56,9 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
    `MultiThreadedExecutor(2)` + 独立 callback group，避免 200 Hz 云台回调被推理阻塞。
 2. **检测关联**：不再只按“画面中心最近”，而是先与 EKF 预测的 4 块装甲板做
    `3D 距离 + 0.15·相位差` 关联，门限 `0.85 m`；旧目标连续丢失 ≥50 ms 才允许锁新目标。
-3. **state_age**：用 `now_ros − image_stamp` 实测采图→求解耗时，显式传给火控；
-   异常时间戳归零并 clamp 到 `max_state_age_sec`。
+3. **state_age**：在检测 + IPPE PnP + 跟踪器更新**全部完成后**再计算 `now_ros − image_stamp`，
+   确保 Nano 上十几到几十毫秒的推理耗时被超前量真实补偿；异常时间戳归零并 clamp 到
+   `max_state_age_sec`，`pipeline_latency_sec` 仍只表示命令通路延迟。
 4. **R 输入**：把 `pose.distance_m`、`pose.reproj_error_px` 传给滤波器。
 5. **KF 参数**：`q_pos/q_vel/r_xyz/gate/adaptive_q/...` 全部从 YAML 注入，修掉
    “切到 kalman_cv 后调参全失效”的问题。
@@ -87,7 +88,7 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 - `sentry_autoaim.yaml`：新增门限、自适应 Q、关联、时间基准、限频、迟滞、不确定度等参数；
 - `infantry/heavy`：补全 tracker/fire_control 覆盖项，并标注半径/延迟必须实测；
 - Web Monitor HUD 增加 `σ_xy / σ_yaw / NIS / Rej / dT_imu / dT_img`；
-- 新增 `src/rv_autoaim/test/test_trackers.py`（18 个用例），CI 增加单元测试步骤；
+- 新增 `src/rv_autoaim/test/test_trackers.py`（23 个用例），CI 增加单元测试步骤；
 - `rv_autoaim/__init__.py` 改为 PEP 562 惰性导出，纯滤波器测试不再需要 OpenCV/ROS。
 
 ---
@@ -100,7 +101,7 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 python -m unittest discover -s src/rv_autoaim/test -v
 ```
 
-当前结果：**18/18 OK**，覆盖：
+当前结果：**23/23 OK**，覆盖：
 
 - 静止目标：中心误差 <3 cm、速度 <0.08 m/s、半径 <2 cm；
 - 匀速平移：速度误差 <0.18 m/s；
@@ -108,7 +109,8 @@ python -m unittest discover -s src/rv_autoaim/test -v
 - 平移 + 自转；
 - 正弦变速小陀螺 ±7 rad/s @0.8 Hz：ω RMSE <1.6 rad/s；
 - 单帧 1.5 m 野值：拒收且速度不被清零；
-- 目标 ID 切换：2 帧确认后重建；
+- 目标 ID 切换：同一候选 ID 连续 2 帧确认；候选改变/缺测会清零，交替 ID 不误切换；
+- 角速度初值：短缺口用累计时间、长缺口禁用、门限拒收不提交；
 - 0.2 s 遮挡：滑行后恢复；
 - NaN 观测：按丢帧处理；
 - 各向异性 R：径向方差 >4× 切向方差；

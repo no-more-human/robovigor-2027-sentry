@@ -139,7 +139,8 @@ class RobotSpinEKF:
 
         # 诊断 / 自适应状态
         self._q_scale = 1.0
-        self._id_mismatch = 0
+        self._pending_target_id = -1
+        self._pending_target_hits = 0
         self._reject_streak = 0
         self._omega_initialized = False
         self.last_nis = 0.0
@@ -157,6 +158,15 @@ class RobotSpinEKF:
     # ------------------------------------------------------------------
     # 生命周期
     # ------------------------------------------------------------------
+    def _reset_target_confirmation(self) -> None:
+        """清空“待确认的新目标 ID”状态。
+
+        换目标必须是同一个候选 ID 连续 N 帧有效观测；缺测帧或候选 ID 改变都会
+        打断确认，避免 7 -> 1 这种交替分类抖动被累计成 2 帧。
+        """
+        self._pending_target_id = -1
+        self._pending_target_hits = 0
+
     def reset(self) -> None:
         self.x.fill(0.0)
         self.P = np.eye(self.STATE_DIM, dtype=np.float64)
@@ -166,7 +176,7 @@ class RobotSpinEKF:
         self.target_id = 0
 
         self._q_scale = 1.0
-        self._id_mismatch = 0
+        self._reset_target_confirmation()
         self._reject_streak = 0
         self._omega_initialized = False
         self.last_nis = 0.0
@@ -207,7 +217,7 @@ class RobotSpinEKF:
         self.tracked_frames = 1
         self.target_id = int(target_id)
 
-        self._id_mismatch = 0
+        self._reset_target_confirmation()
         self._reject_streak = 0
         self._omega_initialized = False
         self.last_plate_index = 0
@@ -381,6 +391,7 @@ class RobotSpinEKF:
     # ------------------------------------------------------------------
     def _coast(self, dt: float) -> bool:
         """无有效观测：仅预测并累计丢帧时间；超时后重置。"""
+        self._reset_target_confirmation()
         if not self.initialized:
             return False
         self.lost_sec += max(0.0, float(dt))
@@ -405,7 +416,9 @@ class RobotSpinEKF:
         ----
         pos_world_m, armor_yaw_rad : 当前帧观测；None/NaN 表示丢帧。
         dt                        : 距上一帧的真实时间（s）。
-        target_id                 : 检测器给出的机器人编号（1/3/7），用于换目标保护。
+        target_id                 : 检测器给出的机器人编号（1/3/7）。同一个候选 ID
+                                    连续 `target_id_confirm_frames` 帧有效观测才切换；
+                                    缺测或候选 ID 改变会清零确认计数。
         distance_m                : PnP 相机系测距（m），用于自适应 R；缺省用位置模长。
         reproj_error_px           : 四点重投影 RMS（px），用于自适应 R。
         """
@@ -424,32 +437,45 @@ class RobotSpinEKF:
             self.init_from_armor(z_xyz, yaw_meas, target_id=target_id)
             return True
 
-        # ---- 换目标保护：连续 N 帧 ID 不同才重建，避免分类抖动 ----
+        # ---- 换目标保护：同一个候选 ID 连续 N 帧才重建，避免分类抖动/串目标 ----
         if int(target_id) != int(self.target_id):
-            self._id_mismatch += 1
-            if self._id_mismatch < self.target_id_confirm_frames:
+            candidate_id = int(target_id)
+            if candidate_id == self._pending_target_id:
+                self._pending_target_hits += 1
+            else:
+                self._pending_target_id = candidate_id
+                self._pending_target_hits = 1
+
+            if self._pending_target_hits < self.target_id_confirm_frames:
                 self._predict_step(dt)
                 self.lost_sec += dt
                 return True
+
             self.target_switches += 1
-            self.init_from_armor(z_xyz, yaw_meas, target_id=target_id)
+            self.init_from_armor(z_xyz, yaw_meas, target_id=candidate_id)
             return True
-        self._id_mismatch = 0
+        self._reset_target_confirmation()
 
         self._predict_step(dt)
 
-        # ---- 第二帧用相位差初始化 omega：避免 0 初速下第一圈就滑过 45° 相位而锁错板 ----
-        if self.tracked_frames == 1 and not self._omega_initialized and dt > 1e-4:
-            omega_guess = wrap_period(yaw_meas - float(self.x[6]), self.step_angle) / dt
+        # ---- 第二帧用相位差准备 omega 初值（只计算，不提交） ----
+        # 必须使用“两次有效观测之间的累计时间”，而不是当前帧间隔：若首帧后
+        # 缺测 0.08 s、下一帧 dt=0.02 s，只看 dt 会把角速度放大 5 倍。
+        dt_since_valid = max(0.0, float(self.lost_sec) + dt)
+        max_init_span = 0.5 * self.step_angle / max(self.max_yaw_rate_rad_s, 1e-3)
+        omega_candidate: Optional[float] = None
+        if (
+            self.tracked_frames == 1
+            and not self._omega_initialized
+            and 1e-4 < dt_since_valid <= max_init_span
+        ):
+            omega_guess = (
+                wrap_period(yaw_meas - float(self.x[6]), self.step_angle) / dt_since_valid
+            )
             if math.isfinite(omega_guess) and abs(omega_guess) <= self.max_yaw_rate_rad_s:
-                self.x[7] = float(
+                omega_candidate = float(
                     np.clip(omega_guess, -self.max_yaw_rate_rad_s, self.max_yaw_rate_rad_s)
                 )
-                self.P[7, :] = 0.0
-                self.P[:, 7] = 0.0
-                self.P[7, 7] = 1.0
-                self.P[6, 6] = max(float(self.P[6, 6]), 0.01)
-            self._omega_initialized = True
 
         # ---- 连续相位换板：只把残差折叠到 ±step/2，不移动 theta ----
         phase_err = wrap_rad(yaw_meas - float(self.x[6]))
@@ -501,6 +527,18 @@ class RobotSpinEKF:
             if self._reject_streak >= self.reject_reset_count:
                 self.init_from_armor(z_xyz, yaw_meas, target_id=target_id)
             return True
+
+        # ---- 门限通过后才提交 omega 初值，拒收帧不得污染状态 ----
+        # S = H P H^T + R 不依赖 omega 行/列（H[:,7]=0），因此可以先用旧 P 过门限，
+        # 再写入候选初值并用新 P 重算 K，门限结果不变。
+        if self.tracked_frames == 1 and not self._omega_initialized:
+            if omega_candidate is not None:
+                self.x[7] = float(omega_candidate)
+                self.P[7, :] = 0.0
+                self.P[:, 7] = 0.0
+                self.P[7, 7] = 1.0
+                self.P[6, 6] = max(float(self.P[6, 6]), 0.01)
+            self._omega_initialized = True
 
         try:
             K = np.linalg.solve(S, H @ self.P).T
