@@ -53,6 +53,7 @@ autoaim_node:
       max_yaw_sigma_rad: 0.12
       max_aim_sigma_m: 0.12
       max_state_age_sec: 0.20
+      gimbal_timeout_sec: 0.10
     web_monitor:
       enable: false
       port: 5000

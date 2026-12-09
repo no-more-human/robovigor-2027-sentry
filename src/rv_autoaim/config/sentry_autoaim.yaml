@@ -114,6 +114,7 @@ autoaim_node:
       min_fire_interval_sec: 0.11         # 本地点射限频 ≈ 9 Hz，防热量锁枪
       fire_window_frames: 2               # 非小陀螺模式需连续 2 帧满足窗口
       max_fire_lost_sec: 0.05
+      gimbal_timeout_sec: 0.10            # /gimbal/state 超时→fire=0、速度前馈=0 安全停机
       min_tracked_frames: 2
 
       # ---- 前馈 ----

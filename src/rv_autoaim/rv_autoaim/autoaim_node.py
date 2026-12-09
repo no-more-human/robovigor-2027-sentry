@@ -190,6 +190,7 @@ class AutoaimNode(Node):
         self.declare_parameter("fire_control.hurt_pitch_rad", -0.05)
         self.declare_parameter("fire_control.min_tracked_frames", 2)
         self.declare_parameter("fire_control.max_fire_lost_sec", 0.05)
+        self.declare_parameter("fire_control.gimbal_timeout_sec", 0.10)
         self.declare_parameter("fire_control.max_state_age_sec", 0.20)
         self.declare_parameter("fire_control.min_fire_interval_sec", 0.11)
         self.declare_parameter("fire_control.fire_window_frames", 2)
@@ -223,6 +224,9 @@ class AutoaimNode(Node):
         )
         self._default_patrol_scan_speed_rad_s = float(
             self.get_parameter("fire_control.default_patrol_scan_speed_rad_s").value
+        )
+        self._gimbal_timeout_sec = float(
+            self.get_parameter("fire_control.gimbal_timeout_sec").value
         )
 
         model_path = _resolve_resource_path(str(self.get_parameter("detector.model_path").value))
@@ -369,6 +373,7 @@ class AutoaimNode(Node):
 
         # 运行时状态缓存
         self._imu_lock = threading.Lock()
+        self._directive_lock = threading.Lock()
         self._imu_buffer: List[Tuple[float, np.ndarray]] = []
         self._latest_quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
         self._latest_imu_stamp = 0.0
@@ -521,7 +526,7 @@ class AutoaimNode(Node):
             if abs(raw_scan_speed) > 1e-6
             else self._default_patrol_scan_speed_rad_s
         )
-        self._directive = VisionCtrlDirective(
+        directive = VisionCtrlDirective(
             force_ceasefire=bool(msg.force_ceasefire),
             enable_scan=bool(msg.enable_scan),
             scan_center_yaw_rad=float(msg.scan_center_yaw_rad),
@@ -531,6 +536,8 @@ class AutoaimNode(Node):
             hurt_target_yaw_rad=float(msg.hurt_target_yaw_rad),
             max_fire_rate_hz=int(msg.max_fire_rate_hz),
         )
+        with self._directive_lock:
+            self._directive = directive
 
     def _compute_frame_dt(self, msg: Image, now_mono: float) -> float:
         """优先采用有效的图像 Header 时间戳差值计算 dt，时间戳为 0 或跳变异常时回退 perf_counter。"""
@@ -681,6 +688,45 @@ class AutoaimNode(Node):
             return float(now_ros_sec - image_stamp_sec)
         return 0.0
 
+    def _publish_safe_stop(
+        self,
+        image_stamp_sec: float,
+        fallback_time_sec: float,
+        yaw_rad: float,
+        pitch_rad: float,
+        reason: str,
+    ) -> None:
+        """云台状态不可用时发布安全停机命令：fire=0、速度前馈=0、不锁定目标。"""
+        now_ros = self.get_clock().now().to_msg()
+        self.get_logger().warn(
+            f"autoaim safe stop: {reason}",
+            throttle_duration_sec=1.0,
+        )
+
+        cmd_msg = GimbalCmd()
+        cmd_msg.header.stamp = now_ros
+        cmd_msg.header.frame_id = self._world_frame_id
+        cmd_msg.mode = int(GimbalCmd.MODE_HOLD_OR_SCAN)
+        cmd_msg.yaw_target_rad = float(yaw_rad)
+        cmd_msg.pitch_target_rad = float(pitch_rad)
+        cmd_msg.yaw_vel_ff_rad_s = 0.0
+        cmd_msg.pitch_vel_ff_rad_s = 0.0
+        cmd_msg.fire = int(GimbalCmd.FIRE_OFF)
+        cmd_msg.target_id = 0
+        cmd_msg.target_distance_m = 0.0
+        cmd_msg.source_timestamp = float(
+            image_stamp_sec if image_stamp_sec > 0.0 else fallback_time_sec
+        )
+        self._cmd_pub.publish(cmd_msg)
+
+        tgt_msg = ArmorTarget()
+        tgt_msg.header.stamp = now_ros
+        tgt_msg.header.frame_id = self._world_frame_id
+        tgt_msg.locked = False
+        tgt_msg.target_id = 0
+        tgt_msg.armor_color = int(2 if self._self_color_id == 1 else 1)
+        self._target_pub.publish(tgt_msg)
+
     def _on_image(self, msg: Image) -> None:
         t0 = time.perf_counter()
         dt = self._compute_frame_dt(msg, t0)
@@ -730,13 +776,31 @@ class AutoaimNode(Node):
         # 火控使用一条完整云台消息的快照（yaw/pitch/角速度同源），位姿仍用图像
         # 时间戳插值；两者通过 state_age / solve_time 对齐到同一决策时刻。
         (
-            _,
+            gimbal_stamp,
             _,
             gimbal_yaw_rad,
             gimbal_pitch_rad,
             gimbal_yaw_vel_rad_s,
             gimbal_pitch_vel_rad_s,
         ) = self._read_gimbal_snapshot()
+        now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
+        gimbal_age_sec = (
+            float(now_ros_sec - gimbal_stamp) if gimbal_stamp > 0.0 else float("inf")
+        )
+        gimbal_valid = 0.0 <= gimbal_age_sec <= self._gimbal_timeout_sec
+        if not gimbal_valid:
+            self._publish_safe_stop(
+                image_stamp,
+                t0,
+                gimbal_yaw_rad,
+                gimbal_pitch_rad,
+                f"gimbal state invalid (stamp={gimbal_stamp:.3f}, age={gimbal_age_sec:.3f}s)",
+            )
+            return
+
+        # 停火指令与最终发布共用同一把短锁；推理/求解不在锁内。
+        with self._directive_lock:
+            directive = self._directive
 
         # 火控限频必须使用“即将求解/发布”的单调时刻，而不是推理前的 t0；
         # t0 仍用于帧间隔/FPS，避免推理耗时波动导致开火间隔被提前消耗。
@@ -753,15 +817,21 @@ class AutoaimNode(Node):
 
         # 计算火控输出
         if self._tracker_type == "kalman_cv":
+            measurement_updated = best_pose is not None and self.kf_cv.lost_sec <= 1e-9
+        else:
+            measurement_updated = ekf_measurement_accepted
+
+        if self._tracker_type == "kalman_cv":
             out = self.aim_solver.solve_cv(
                 self.kf_cv,
                 gimbal_yaw_rad,
                 gimbal_pitch_rad,
                 solve_time,
-                self._directive,
+                directive,
                 state_age_sec=state_age,
                 current_yaw_vel_rad_s=gimbal_yaw_vel_rad_s,
                 current_pitch_vel_rad_s=gimbal_pitch_vel_rad_s,
+                measurement_updated=measurement_updated,
             )
             center_world = self.kf_cv.position
             vel_world = self.kf_cv.velocity
@@ -769,17 +839,18 @@ class AutoaimNode(Node):
             radius = 0.0
             target_yaw = 0.0
             tracker_target_id = 0
-            tracker_accepted = best_det is not None and best_pose is not None
+            tracker_accepted = measurement_updated
         else:
             out = self.aim_solver.solve_ekf(
                 self.ekf,
                 gimbal_yaw_rad,
                 gimbal_pitch_rad,
                 solve_time,
-                self._directive,
+                directive,
                 state_age_sec=state_age,
                 current_yaw_vel_rad_s=gimbal_yaw_vel_rad_s,
                 current_pitch_vel_rad_s=gimbal_pitch_vel_rad_s,
+                measurement_updated=measurement_updated,
             )
             center_world = self.ekf.center_position
             vel_world = self.ekf.center_velocity
@@ -787,7 +858,7 @@ class AutoaimNode(Node):
             radius = self.ekf.mean_radius_m
             target_yaw = self.ekf.current_plate_yaw_rad if self.ekf.initialized else 0.0
             tracker_target_id = int(self.ekf.target_id) if self.ekf.initialized else 0
-            tracker_accepted = ekf_measurement_accepted
+            tracker_accepted = measurement_updated
 
         now_ros = self.get_clock().now().to_msg()
         if self._tracker_type == "kalman_cv":
@@ -805,11 +876,16 @@ class AutoaimNode(Node):
         cmd_msg.pitch_target_rad = float(out.pitch_target_rad)
         cmd_msg.yaw_vel_ff_rad_s = float(out.yaw_vel_ff_rad_s)
         cmd_msg.pitch_vel_ff_rad_s = float(out.pitch_vel_ff_rad_s)
-        cmd_msg.fire = int(out.fire)
         cmd_msg.target_id = int(target_id)
         cmd_msg.target_distance_m = float(out.distance_m)
         cmd_msg.source_timestamp = float(image_stamp if image_stamp > 0.0 else t0)
-        self._cmd_pub.publish(cmd_msg)
+        # 停火状态与最终发布共享同一个短临界区：即使 SentryVisionCtrl 在求解后
+        # 才到达，也不能把基于旧 directive 的 fire=1 发出去。
+        with self._directive_lock:
+            if self._directive.force_ceasefire:
+                out.fire = 0
+            cmd_msg.fire = int(out.fire)
+            self._cmd_pub.publish(cmd_msg)
 
         # 2. 发布跨网线敌情状态消息 ArmorTarget (供 Nano-B 行为树决策读取)
         tgt_msg = ArmorTarget()

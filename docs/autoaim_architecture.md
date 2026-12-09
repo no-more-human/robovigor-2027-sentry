@@ -49,5 +49,5 @@ flowchart LR
   `aim_and_fire_solver.py` 加入距离自适应俯仰窗口、协方差门控、`r·ω` 前馈、迟滞与限频。
 - **仍待做**：世界系原点仍在云台（缺底盘平移补偿）；匀角速模型可用 CT/CA IMM 或角加速度状态
   进一步升级；多目标 filter bank、`rm_aim_sim` 闭环和实车延迟/半径标定尚未完成。
-- **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`（27 个纯 NumPy 用例），
+- **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`（28 个纯 NumPy 用例），
   详见 [`docs/kalman_optimization.md`](kalman_optimization.md)。

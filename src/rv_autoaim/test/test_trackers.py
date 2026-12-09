@@ -527,6 +527,21 @@ class TestAimAndFireSolver(unittest.TestCase):
         )
         self.assertEqual(out.fire, 1)
 
+    def test_missing_measurement_blocks_fire(self) -> None:
+        ekf = self._converged_ekf()
+        solver = self._solver()
+        base = solver.solve_ekf(ekf, 0.0, 0.0, 1.0, state_age_sec=0.0)
+        out = solver.solve_ekf(
+            ekf,
+            base.yaw_target_rad,
+            base.pitch_target_rad,
+            1.01,
+            state_age_sec=0.0,
+            measurement_updated=False,
+        )
+        self.assertEqual(out.fire, 0)
+        self.assertEqual(solver._fire_ready_frames, 0)
+
     def test_spin_mode_outputs_finite(self) -> None:
         ekf = self._converged_ekf(spin=6.0)
         solver = self._solver()

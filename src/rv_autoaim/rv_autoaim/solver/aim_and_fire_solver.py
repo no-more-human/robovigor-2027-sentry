@@ -87,6 +87,7 @@ class BaseAimAndFireSolver(ABC):
         state_age_sec: float = 0.0,
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
+        measurement_updated: bool = True,
     ) -> AimControlOutput:
         raise NotImplementedError
 
@@ -350,6 +351,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         state_age_sec: float = 0.0,
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
+        measurement_updated: bool = True,
     ) -> AimControlOutput:
         ctrl = (
             directive
@@ -471,6 +473,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             and pitch_err <= pitch_hit_window
             and ballistic_plate.effective_hit_speed_ok
             and uncertainty_ok
+            and measurement_updated
             and (ekf.lost_sec <= 0.0 or ekf.lost_sec < self.max_fire_lost_sec)
         )
 
@@ -524,6 +527,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         state_age_sec: float = 0.0,
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
+        measurement_updated: bool = True,
     ) -> AimControlOutput:
         """适配 6 维保底 KalmanCV3D 的超前弹道与动态窗口火控接口。
 
@@ -589,6 +593,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             and pitch_err <= pitch_win
             and sol.effective_hit_speed_ok
             and uncertainty_ok
+            and measurement_updated
             and (kf_cv.lost_sec <= 0.0 or kf_cv.lost_sec < self.max_fire_lost_sec)
         )
         if in_window:

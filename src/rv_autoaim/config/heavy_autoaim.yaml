@@ -58,6 +58,7 @@ autoaim_node:
       max_yaw_sigma_rad: 0.10
       max_aim_sigma_m: 0.10
       max_state_age_sec: 0.25
+      gimbal_timeout_sec: 0.10
       max_yaw_rate_ff_rad_s: 14.0
     web_monitor:
       enable: false
