@@ -316,6 +316,32 @@ class TestRobotSpinEKF(unittest.TestCase):
         self.assertEqual(ekf.target_id, 3)
         self.assertEqual(ekf.target_switches, 0)
 
+    def test_target_id_pending_timeout_resets(self) -> None:
+        rng = np.random.default_rng(76)
+        ekf = _make_ekf()
+        center = np.array([5.0, 0.0])
+        theta = math.pi
+        for _ in range(40):
+            pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+            z, zyaw = _noisy(pos, yaw, rng)
+            ekf.update(z, zyaw, 0.01, target_id=3)
+
+        reset_seen = False
+        for i in range(60):
+            candidate_id = 7 if i % 2 == 0 else 1
+            pos, yaw, _ = _visible_plate(center, theta, 0.25, 0.25)
+            z, zyaw = _noisy(pos, yaw, rng)
+            ok = ekf.update(z, zyaw, 0.01, target_id=candidate_id)
+            if not ok:
+                reset_seen = True
+                self.assertFalse(ekf.initialized)
+                self.assertEqual(ekf.target_id, 0)
+                self.assertEqual(ekf.lost_sec, 0.0)
+                break
+
+        self.assertTrue(reset_seen)
+        self.assertEqual(ekf.target_switches, 0)
+
     def test_omega_init_uses_elapsed_time_across_short_gap(self) -> None:
         ekf = _make_ekf()
         center = np.array([4.0, 0.0])
@@ -372,7 +398,7 @@ class TestRobotSpinEKF(unittest.TestCase):
         self.assertTrue(ekf._omega_initialized)
         self.assertLess(abs(ekf.v_yaw_rad_s - 1.0), 0.6)
 
-
+    def test_occlusion_coasts_then_recovers(self) -> None:
         rng = np.random.default_rng(83)
         ekf = _make_ekf()
         center = np.array([4.2, 0.5])
@@ -476,6 +502,12 @@ class TestAimAndFireSolver(unittest.TestCase):
             state_age_sec=0.01,
         )
         self.assertEqual(out2.fire, 1)
+
+    def test_large_state_age_clamped_by_solver(self) -> None:
+        ekf = self._converged_ekf()
+        solver = self._solver()
+        out = solver.solve_ekf(ekf, 0.0, 0.0, 1.0, state_age_sec=5.0)
+        self.assertAlmostEqual(out.state_age_sec, solver.max_state_age_sec, places=6)
 
     def test_spin_mode_outputs_finite(self) -> None:
         ekf = self._converged_ekf(spin=6.0)

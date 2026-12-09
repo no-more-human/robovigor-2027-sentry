@@ -650,9 +650,13 @@ class AutoaimNode(Node):
 
         必须在检测 + PnP + 关联/跟踪器更新之后调用；否则 Nano 上十几到几十毫秒的
         推理耗时不会被火控的超前量补偿，运动目标会打提前量不足。
+
+        这里只负责返回真实正年龄：即使年龄很大也不能回退为 0（否则火控会误以为
+        图像新鲜）。`solve_ekf()` / `solve_cv()` 会按 `max_state_age_sec` 统一限幅；
+        “过期图像是否丢帧/停火”属于独立的策略决策，本方法不擅自处理。
         """
         now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
-        if image_stamp_sec > 0.0 and 0.0 <= (now_ros_sec - image_stamp_sec) <= 1.0:
+        if image_stamp_sec > 0.0 and (now_ros_sec - image_stamp_sec) >= 0.0:
             return float(now_ros_sec - image_stamp_sec)
         return 0.0
 

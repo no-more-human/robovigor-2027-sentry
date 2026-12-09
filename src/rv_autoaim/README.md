@@ -44,4 +44,4 @@ rv_autoaim/
    - **仍待做**：世界系原点仍在云台（缺底盘平移补偿）、CT/CA IMM、多目标 filter bank、
      `rm_aim_sim` 共享内存桥接与实车延迟/半径标定。详见
      [`docs/kalman_optimization.md`](../../docs/kalman_optimization.md)。
-   - **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`，当前 23/23 通过。
+   - **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`，当前 26/26 通过。

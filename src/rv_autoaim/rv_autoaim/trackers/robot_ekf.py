@@ -447,8 +447,11 @@ class RobotSpinEKF:
                 self._pending_target_hits = 1
 
             if self._pending_target_hits < self.target_id_confirm_frames:
-                self._predict_step(dt)
                 self.lost_sec += dt
+                if self.lost_sec > self.max_lost_sec:
+                    self.reset()
+                    return False
+                self._predict_step(dt)
                 return True
 
             self.target_switches += 1
