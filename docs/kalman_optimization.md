@@ -92,7 +92,7 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 - `sentry_autoaim.yaml`：新增门限、自适应 Q、关联、时间基准、限频、迟滞、不确定度等参数；
 - `infantry/heavy`：补全 tracker/fire_control 覆盖项，并标注半径/延迟必须实测；
 - Web Monitor HUD 增加 `σ_xy / σ_yaw / NIS / Rej / dT_imu / dT_img`；
-- 新增 `src/rv_autoaim/test/test_trackers.py`（27 个用例），CI 增加单元测试步骤；
+- 新增 `src/rv_autoaim/test/test_trackers.py`（27 个用例；本地 `unittest` 运行，不改 `.github/`）；
 - `rv_autoaim/__init__.py` 改为 PEP 562 惰性导出，纯滤波器测试不再需要 OpenCV/ROS。
 
 ---
