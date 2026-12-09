@@ -907,27 +907,20 @@ class AutoaimNode(Node):
         cmd_msg.source_timestamp = float(image_stamp if image_stamp > 0.0 else t0)
         # 停火状态与最终发布共享同一个短临界区：即使 SentryVisionCtrl 在求解后
         # 才到达，也不能把基于旧 directive 的 fire=1 发出去。
+        #
+        # 注意：这里必须检查“本次决策所用快照 A”的年龄，而不是发布瞬间最新的
+        # 快照 B。B 新鲜不能证明 A 新鲜；求解耗时超过 gimbal_timeout 时，
+        # 即使期间来了新 B，基于旧 A 的命令也不能发布。
         publish_invalid = False
-        publish_yaw_rad = gimbal_yaw_rad
-        publish_pitch_rad = gimbal_pitch_rad
-        publish_age_sec = 0.0
+        decision_age_sec = 0.0
         with self._directive_lock:
-            # 求解期间快照可能超时，发布前按与前面相同的规则再复核一次。
-            (
-                publish_stamp,
-                _,
-                publish_yaw_rad,
-                publish_pitch_rad,
-                _,
-                _,
-            ) = self._read_gimbal_snapshot()
             publish_now_sec = self.get_clock().now().nanoseconds * 1e-9
-            publish_age_sec = (
-                float(publish_now_sec - publish_stamp)
-                if publish_stamp > 0.0
+            decision_age_sec = (
+                float(publish_now_sec - gimbal_stamp)
+                if gimbal_stamp > 0.0
                 else float("inf")
             )
-            if not (0.0 <= publish_age_sec <= self._gimbal_timeout_sec):
+            if not (0.0 <= decision_age_sec <= self._gimbal_timeout_sec):
                 publish_invalid = True
             else:
                 if self._directive.force_ceasefire:
@@ -940,9 +933,9 @@ class AutoaimNode(Node):
             self._publish_safe_stop(
                 image_stamp,
                 t0,
-                publish_yaw_rad,
-                publish_pitch_rad,
-                f"gimbal state expired before publish (age={publish_age_sec:.3f}s)",
+                gimbal_yaw_rad,
+                gimbal_pitch_rad,
+                f"decision gimbal snapshot expired before publish (age={decision_age_sec:.3f}s)",
             )
             self._render_stop_monitor(frame, detections, state_age)
             return

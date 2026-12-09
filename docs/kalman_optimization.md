@@ -70,8 +70,9 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 7. **source_timestamp**：改为图像 `header.stamp`，可用于端到端延迟统计。
 8. **安全停机**：`/gimbal/state` 无样本或超过 `gimbal_timeout_sec`（默认 0.10 s）时，
    不把求解结果发给 `GimbalCmd`，改为 `mode=0 / fire=0 / 速度前馈=0 / 不锁定目标`；
-   `SentryVisionCtrl.force_ceasefire` 与最终发布共用同一短锁，发布前复核停火状态与云台
-   快照年龄，避免求解后到达的停火/超时仍发布旧 `fire=1`；
+   `SentryVisionCtrl.force_ceasefire` 与最终发布共用同一短锁，发布前复核停火状态与
+   **本次决策所用快照 A** 的年龄（不是发布瞬间最新的 B），避免求解后到达的停火或
+   求解耗时超时仍发布旧 `fire=1`；
    全零/NaN/极小四元数直接丢弃且不刷新快照时间戳；停机分支同时清零
    `reset_fire_readiness()`（不清选板/小陀螺状态）。
 
