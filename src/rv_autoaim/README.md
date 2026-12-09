@@ -41,7 +41,9 @@ rv_autoaim/
    - **已修**：节点按图像 header 时间戳 SLERP 对齐 200 Hz IMU，检测关联改为 EKF 预测位置，
      `state_age` 实测传入火控；火控加入距离自适应俯仰窗口、协方差门控、`r·ω` 前馈、
      选板/小陀螺迟滞与本地点射限频。
+     限制：图像时间戳超出 256 帧 IMU 缓存范围时，`_quat_at` 回退到最近端点姿态、不做
+     SLERP，且端点时间差目前不参与停火门控。
    - **仍待做**：世界系原点仍在云台（缺底盘平移补偿）、CT/CA IMM、多目标 filter bank、
      `rm_aim_sim` 共享内存桥接与实车延迟/半径标定。详见
      [`docs/kalman_optimization.md`](../../docs/kalman_optimization.md)。
-   - **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`，当前 28/28 通过。
+   - **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`，当前 30/30 通过。

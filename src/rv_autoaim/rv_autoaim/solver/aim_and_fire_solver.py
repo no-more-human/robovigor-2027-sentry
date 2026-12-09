@@ -87,7 +87,7 @@ class BaseAimAndFireSolver(ABC):
         state_age_sec: float = 0.0,
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
-        measurement_updated: bool = True,
+        measurement_updated: bool = False,
     ) -> AimControlOutput:
         raise NotImplementedError
 
@@ -175,6 +175,13 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
     def _reset_engagement(self) -> None:
         self._prev_plate_index = -1
         self._spin_mode = False
+        self._fire_ready_frames = 0
+
+    def reset_fire_readiness(self) -> None:
+        """仅清零连续满足开火窗口的计数，保留选板/小陀螺迟滞状态。
+
+        用于云台状态超时的安全停机分支：停机前后的帧不能被当成“连续两帧”。
+        """
         self._fire_ready_frames = 0
 
     def _select_plate(self, plates: List[PredictedArmor], facing_yaw: float) -> PredictedArmor:
@@ -351,7 +358,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         state_age_sec: float = 0.0,
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
-        measurement_updated: bool = True,
+        measurement_updated: bool = False,
     ) -> AimControlOutput:
         ctrl = (
             directive
@@ -527,7 +534,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         state_age_sec: float = 0.0,
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
-        measurement_updated: bool = True,
+        measurement_updated: bool = False,
     ) -> AimControlOutput:
         """适配 6 维保底 KalmanCV3D 的超前弹道与动态窗口火控接口。
 

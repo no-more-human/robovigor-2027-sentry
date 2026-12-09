@@ -483,11 +483,13 @@ class RobotSpinEKF:
         # ---- 连续相位换板：只把残差折叠到 ±step/2，不移动 theta ----
         phase_err = wrap_rad(yaw_meas - float(self.x[6]))
         plate_index = int(round(phase_err / self.step_angle)) % self.armor_num
-        yaw_residual = wrap_period(phase_err, self.step_angle)
         r_idx = self._radius_index(plate_index)
         r_used = float(self.x[r_idx])
 
         hx, H = self._h_and_jacobian(self.x, plate_index)
+        # 必须相对“所选板号”的预测角求残差。直接用 wrap_period(phase_err, step)
+        # 在 +step/2 边界会选板 0 却得到 -step/2，位置模型与 yaw 新息方向相反。
+        yaw_residual = wrap_rad(yaw_meas - float(hx[3]))
         y = np.array(
             [z_xyz[0] - hx[0], z_xyz[1] - hx[1], z_xyz[2] - hx[2], yaw_residual],
             dtype=np.float64,

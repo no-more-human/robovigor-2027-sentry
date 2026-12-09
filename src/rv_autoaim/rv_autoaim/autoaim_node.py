@@ -447,9 +447,10 @@ class AutoaimNode(Node):
         quat = np.asarray([float(v) for v in msg.imu_quat], dtype=np.float64).reshape(4)
         norm = float(np.linalg.norm(quat))
         if not np.all(np.isfinite(quat)) or norm < 1e-9:
-            quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
-        else:
-            quat = quat / norm
+            # 全零/NaN/极小四元数表示姿态不可用：不要用单位姿态装作有效样本，
+            # 也不刷新快照时间戳；后续有效样本再恢复。
+            return
+        quat = quat / norm
 
         stamp = self._stamp_to_sec(msg.header.stamp)
         if not math.isfinite(stamp) or stamp <= 0.0:
@@ -727,6 +728,29 @@ class AutoaimNode(Node):
         tgt_msg.armor_color = int(2 if self._self_color_id == 1 else 1)
         self._target_pub.publish(tgt_msg)
 
+    def _render_stop_monitor(self, frame: np.ndarray, detections, state_age_sec: float) -> None:
+        """安全停机时刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
+        if not self.monitor.enable:
+            return
+        nis, rejected = self._tracker_diagnostics()
+        self.monitor.render_and_push(
+            bgr_frame=frame,
+            detections=detections,
+            center_px=None,
+            aim_px=None,
+            distance_m=0.0,
+            omega_rad_s=0.0,
+            bullet_speed_mps=self.projectile.bullet_speed_mps,
+            fire=0,
+            fps=self._fps_ema,
+            tracker_sigma_m=0.0,
+            yaw_sigma_rad=0.0,
+            nis=nis,
+            rejected=rejected,
+            imu_age_ms=self._last_imu_age_sec * 1000.0,
+            state_age_ms=state_age_sec * 1000.0,
+        )
+
     def _on_image(self, msg: Image) -> None:
         t0 = time.perf_counter()
         dt = self._compute_frame_dt(msg, t0)
@@ -789,6 +813,7 @@ class AutoaimNode(Node):
         )
         gimbal_valid = 0.0 <= gimbal_age_sec <= self._gimbal_timeout_sec
         if not gimbal_valid:
+            self.aim_solver.reset_fire_readiness()
             self._publish_safe_stop(
                 image_stamp,
                 t0,
@@ -796,6 +821,7 @@ class AutoaimNode(Node):
                 gimbal_pitch_rad,
                 f"gimbal state invalid (stamp={gimbal_stamp:.3f}, age={gimbal_age_sec:.3f}s)",
             )
+            self._render_stop_monitor(frame, detections, state_age)
             return
 
         # 停火指令与最终发布共用同一把短锁；推理/求解不在锁内。
@@ -881,11 +907,45 @@ class AutoaimNode(Node):
         cmd_msg.source_timestamp = float(image_stamp if image_stamp > 0.0 else t0)
         # 停火状态与最终发布共享同一个短临界区：即使 SentryVisionCtrl 在求解后
         # 才到达，也不能把基于旧 directive 的 fire=1 发出去。
+        publish_invalid = False
+        publish_yaw_rad = gimbal_yaw_rad
+        publish_pitch_rad = gimbal_pitch_rad
+        publish_age_sec = 0.0
         with self._directive_lock:
-            if self._directive.force_ceasefire:
-                out.fire = 0
-            cmd_msg.fire = int(out.fire)
-            self._cmd_pub.publish(cmd_msg)
+            # 求解期间快照可能超时，发布前按与前面相同的规则再复核一次。
+            (
+                publish_stamp,
+                _,
+                publish_yaw_rad,
+                publish_pitch_rad,
+                _,
+                _,
+            ) = self._read_gimbal_snapshot()
+            publish_now_sec = self.get_clock().now().nanoseconds * 1e-9
+            publish_age_sec = (
+                float(publish_now_sec - publish_stamp)
+                if publish_stamp > 0.0
+                else float("inf")
+            )
+            if not (0.0 <= publish_age_sec <= self._gimbal_timeout_sec):
+                publish_invalid = True
+            else:
+                if self._directive.force_ceasefire:
+                    out.fire = 0
+                cmd_msg.fire = int(out.fire)
+                self._cmd_pub.publish(cmd_msg)
+
+        if publish_invalid:
+            self.aim_solver.reset_fire_readiness()
+            self._publish_safe_stop(
+                image_stamp,
+                t0,
+                publish_yaw_rad,
+                publish_pitch_rad,
+                f"gimbal state expired before publish (age={publish_age_sec:.3f}s)",
+            )
+            self._render_stop_monitor(frame, detections, state_age)
+            return
 
         # 2. 发布跨网线敌情状态消息 ArmorTarget (供 Nano-B 行为树决策读取)
         tgt_msg = ArmorTarget()

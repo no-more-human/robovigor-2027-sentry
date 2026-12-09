@@ -434,6 +434,15 @@ class TestRobotSpinEKF(unittest.TestCase):
         self.assertGreater(ekf.lost_sec, lost_before)
         self.assertEqual(ekf.invalid_measurements, 1)
 
+    def test_yaw_residual_uses_selected_plate_at_boundary(self) -> None:
+        ekf = _make_ekf()
+        center = np.array([5.0, 0.0])
+        pos = np.array([center[0] + 0.25, center[1], -0.10])
+        ekf.init_from_armor(pos, 0.0, target_id=3)
+        ekf.update(pos, math.pi / 4.0, 0.01, target_id=3, distance_m=5.0)
+        # round(0.5) -> 板 0，残差应为 +pi/4，而不是边界另一侧的 -pi/4
+        self.assertAlmostEqual(ekf.last_yaw_residual, math.pi / 4.0, places=6)
+
     def test_radius_anisotropy(self) -> None:
         ekf = _make_ekf()
         R = ekf._measurement_noise(np.array([6.0, 0.0, -0.1]), 6.0, 1.0)
@@ -500,6 +509,7 @@ class TestAimAndFireSolver(unittest.TestCase):
             out.pitch_target_rad,
             1.01,
             state_age_sec=0.01,
+            measurement_updated=True,
         )
         self.assertEqual(out2.fire, 1)
 
@@ -524,8 +534,19 @@ class TestAimAndFireSolver(unittest.TestCase):
             1.01,
             state_age_sec=0.0,
             current_yaw_vel_rad_s=1.0,
+            measurement_updated=True,
         )
         self.assertEqual(out.fire, 1)
+
+    def test_reset_fire_readiness_keeps_engagement_state(self) -> None:
+        solver = self._solver()
+        solver._fire_ready_frames = 2
+        solver._spin_mode = True
+        solver._prev_plate_index = 2
+        solver.reset_fire_readiness()
+        self.assertEqual(solver._fire_ready_frames, 0)
+        self.assertTrue(solver._spin_mode)
+        self.assertEqual(solver._prev_plate_index, 2)
 
     def test_missing_measurement_blocks_fire(self) -> None:
         ekf = self._converged_ekf()

@@ -46,8 +46,10 @@ flowchart LR
 - **已完成**：`robot_ekf.py` 升级为 10 维连续相位 EKF（θ 不再按 90° 硬跳，r0/r1 入状态），
   加入 4 自由度马氏门限、目标 ID 确认、自适应 Q、各向异性 R、角速度第二帧初始化与协方差输出；
   `autoaim_node.py` 按图像时间戳 SLERP 对齐 IMU、按预测位置关联检测、实测 `state_age`；
+  注意：若图像时间戳超出 256 帧 IMU 缓存范围，`_quat_at` 会回退到最近端点姿态而不做
+  SLERP，且该端点时间差目前不参与停火门控，标定时需确认缓存覆盖足够；
   `aim_and_fire_solver.py` 加入距离自适应俯仰窗口、协方差门控、`r·ω` 前馈、迟滞与限频。
 - **仍待做**：世界系原点仍在云台（缺底盘平移补偿）；匀角速模型可用 CT/CA IMM 或角加速度状态
   进一步升级；多目标 filter bank、`rm_aim_sim` 闭环和实车延迟/半径标定尚未完成。
-- **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`（28 个纯 NumPy 用例），
+- **验证**：`python -m unittest discover -s src/rv_autoaim/test -v`（30 个纯 NumPy 用例），
   详见 [`docs/kalman_optimization.md`](kalman_optimization.md)。
