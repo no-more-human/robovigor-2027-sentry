@@ -12,7 +12,8 @@
 【本次优化要点】
   1. 时间基准显式化：dt_lead = 实测 state_age（采图→现在）+ 命令通路延迟 + 飞行时间；
      不再假设“状态就在当前时刻”，Nano 推理抖动会被真实补偿；
-  2. 云台在弹丸命中时刻的角度用当前角 + 实测 yaw/pitch 角速度外推，开火判据更接近真实命中；
+  2. 云台在弹丸出膛时刻的角度用当前角 + 实测 yaw/pitch 角速度外推；目标角仍由弹道解
+     给出并包含飞行时间，开火判据更接近真实出膛状态；
   3. 俯仰窗口随距离自适应（按装甲板半高投影），远距离不再用固定 1.7° 放空枪；
   4. 使用 EKF/KF 协方差做不确定度门控：预测横向 σ 超过目标半宽预算时不开火；
   5. 小陀螺选板/模式切换加入迟滞，避免 45° 边界与 2.2 rad/s 阈值附近指令抖动；
@@ -68,7 +69,7 @@ class AimControlOutput:
     selected_plate_idx: int
     flight_time_s: float
     distance_m: float
-    yaw_sigma_rad: float = 0.0        # 命中时刻瞄准横向 1σ 不确定度（rad），用于监控/日志
+    yaw_sigma_rad: float = 0.0        # 当前状态横向 1σ 折算到角度（rad），用于监控/日志
     state_age_sec: float = 0.0        # 本帧采图→求解的实际耗时（s）
 
 
@@ -427,7 +428,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             ekf, best_plate, spin_fast, ideal_facing_yaw, aim_target_pos
         )
 
-        # Step 4: 未来命中时刻的几何窗口 + 不确定度门控
+        # Step 4: 命中时刻的几何窗口 + 当前状态不确定度门控
         d_eff = max(0.5, float(ballistic_plate.horizontal_dist_m))
         proj_half_width = (
             0.5 * self.small_armor_width_m * max(0.2, math.cos(min(orient_diff, 1.3)))
@@ -438,8 +439,9 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         pitch_hit_window = self._pitch_window(d_eff)
 
         # 不确定度门控使用“当前状态”的协方差：它代表滤波器此刻的估计质量。
-        # 若把 q_vel/q_vyaw 在 t_lead 上继续积分，会把“目标可能机动”的先验当成
-        # 估计误差，导致 5 m 外几乎永远不开火；机动风险由窗口/限频与 max_aim_sigma 控制。
+        # 配置契约：max_aim_sigma_m / max_yaw_sigma_rad 是当前状态 1σ，不是命中时刻
+        # 的预测 1σ。若把 q_vel/q_vyaw 在 t_lead 上继续积分，会把“目标可能机动”的先验
+        # 当成估计误差，导致 5 m 外几乎永远不开火；机动风险由窗口/限频控制。
         sigma_pos = ekf.center_sigma_at(0.0)
         sigma_yaw = ekf.yaw_sigma_at(0.0)
         sigma_lateral = float(math.hypot(sigma_pos, best_plate.radius_m * sigma_yaw))
@@ -448,19 +450,20 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
             sigma_lateral <= self.max_aim_sigma_m and sigma_yaw <= self.max_yaw_sigma_rad
         )
 
-        # Step 5: 命中时刻的云台角预测（当前角 + 实测角速度 * 剩余时间）
-        horizon = self.pipeline_latency_sec + t_fly
-        yaw_at_impact = self._predicted_gimbal_angle(
+        # Step 5: 出膛时刻的云台角预测（当前角 + 实测角速度 * 命令通路延迟）
+        # 弹丸在 pipeline_latency_sec 后离开枪口；此后云台转动不再改变弹道方向。
+        horizon = self.pipeline_latency_sec
+        yaw_at_exit = self._predicted_gimbal_angle(
             current_yaw_rad, current_yaw_vel_rad_s, horizon
         )
-        pitch_at_impact = self._predicted_gimbal_angle(
+        pitch_at_exit = self._predicted_gimbal_angle(
             current_pitch_rad, current_pitch_vel_rad_s, horizon
         )
         plate_yaw_req = wrap_rad(ballistic_plate.yaw_target_rad + self.yaw_zero_bias_rad)
         plate_pitch_req = ballistic_plate.pitch_target_rad + self.pitch_zero_bias_rad
 
-        yaw_err = abs(wrap_rad(plate_yaw_req - yaw_at_impact))
-        pitch_err = abs(plate_pitch_req - pitch_at_impact)
+        yaw_err = abs(wrap_rad(plate_yaw_req - yaw_at_exit))
+        pitch_err = abs(plate_pitch_req - pitch_at_exit)
 
         in_window = (
             orient_diff <= self.max_orient_angle_rad
@@ -566,19 +569,20 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         )
         pitch_win = self._pitch_window(d_eff)
 
+        # 与 EKF 分支一致：门控是“当前状态”1σ；角度约束的是出膛时刻的云台角。
         sigma_pos = kf_cv.center_sigma_at(0.0)
         sigma_angle = float(sigma_pos / d_eff)
         uncertainty_ok = sigma_pos <= self.max_aim_sigma_m
 
-        horizon = self.pipeline_latency_sec + t_fly
-        yaw_at_impact = self._predicted_gimbal_angle(
+        horizon = self.pipeline_latency_sec
+        yaw_at_exit = self._predicted_gimbal_angle(
             current_yaw_rad, current_yaw_vel_rad_s, horizon
         )
-        pitch_at_impact = self._predicted_gimbal_angle(
+        pitch_at_exit = self._predicted_gimbal_angle(
             current_pitch_rad, current_pitch_vel_rad_s, horizon
         )
-        yaw_err = abs(wrap_rad(yaw_cmd - yaw_at_impact))
-        pitch_err = abs(pitch_cmd - pitch_at_impact)
+        yaw_err = abs(wrap_rad(yaw_cmd - yaw_at_exit))
+        pitch_err = abs(pitch_cmd - pitch_at_exit)
 
         in_window = (
             yaw_err <= yaw_win

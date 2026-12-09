@@ -509,6 +509,24 @@ class TestAimAndFireSolver(unittest.TestCase):
         out = solver.solve_ekf(ekf, 0.0, 0.0, 1.0, state_age_sec=5.0)
         self.assertAlmostEqual(out.state_age_sec, solver.max_state_age_sec, places=6)
 
+    def test_fire_gate_uses_muzzle_exit_horizon(self) -> None:
+        ekf = self._converged_ekf()
+        solver = self._solver()
+        base = solver.solve_ekf(ekf, 0.0, 0.0, 1.0, state_age_sec=0.0)
+
+        # 出膛时刻对齐、但命中时刻会因 1 rad/s 转动偏离约 0.2 rad：
+        # 正确实现应允许开火；若误用 pipeline_latency + t_fly 预测则会拒绝。
+        current_yaw = base.yaw_target_rad - 1.0 * solver.pipeline_latency_sec
+        out = solver.solve_ekf(
+            ekf,
+            current_yaw,
+            base.pitch_target_rad,
+            1.01,
+            state_age_sec=0.0,
+            current_yaw_vel_rad_s=1.0,
+        )
+        self.assertEqual(out.fire, 1)
+
     def test_spin_mode_outputs_finite(self) -> None:
         ekf = self._converged_ekf(spin=6.0)
         solver = self._solver()

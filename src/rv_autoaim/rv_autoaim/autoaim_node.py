@@ -706,13 +706,26 @@ class AutoaimNode(Node):
         state_age = self._estimate_state_age_sec(image_stamp)
         self._last_state_age_sec = state_age
 
+        # 火控限频必须使用“即将求解/发布”的单调时刻，而不是推理前的 t0；
+        # t0 仍用于帧间隔/FPS，避免推理耗时波动导致开火间隔被提前消耗。
+        solve_time = time.perf_counter()
+
+        # EKF 只有在本帧观测被当前轨迹真正接受时，才允许把检测 ID/置信度对外发布。
+        ekf_measurement_accepted = (
+            best_det is not None
+            and best_pose is not None
+            and self.ekf.initialized
+            and int(best_det.robot_id) == int(self.ekf.target_id)
+            and self.ekf.lost_sec <= 1e-9
+        )
+
         # 计算火控输出
         if self._tracker_type == "kalman_cv":
             out = self.aim_solver.solve_cv(
                 self.kf_cv,
                 self._current_yaw_rad,
                 self._current_pitch_rad,
-                t0,
+                solve_time,
                 self._directive,
                 state_age_sec=state_age,
                 current_yaw_vel_rad_s=self._current_yaw_vel_rad_s,
@@ -724,12 +737,13 @@ class AutoaimNode(Node):
             radius = 0.0
             target_yaw = 0.0
             tracker_target_id = 0
+            tracker_accepted = best_det is not None and best_pose is not None
         else:
             out = self.aim_solver.solve_ekf(
                 self.ekf,
                 self._current_yaw_rad,
                 self._current_pitch_rad,
-                t0,
+                solve_time,
                 self._directive,
                 state_age_sec=state_age,
                 current_yaw_vel_rad_s=self._current_yaw_vel_rad_s,
@@ -741,13 +755,13 @@ class AutoaimNode(Node):
             radius = self.ekf.mean_radius_m
             target_yaw = self.ekf.current_plate_yaw_rad if self.ekf.initialized else 0.0
             tracker_target_id = int(self.ekf.target_id) if self.ekf.initialized else 0
+            tracker_accepted = ekf_measurement_accepted
 
         now_ros = self.get_clock().now().to_msg()
-        target_id = (
-            int(best_det.robot_id)
-            if best_det is not None
-            else (tracker_target_id if out.tracking else 0)
-        )
+        if self._tracker_type == "kalman_cv":
+            target_id = int(best_det.robot_id) if (best_det is not None and out.tracking) else 0
+        else:
+            target_id = int(tracker_target_id) if out.tracking else 0
         lost_sec = self._tracker_lost_sec()
 
         # 1. 发布云台控制消息 GimbalCmd
@@ -783,7 +797,7 @@ class AutoaimNode(Node):
             tgt_msg.target_v_yaw_rad_s = float(omega)
             tgt_msg.radius_m = float(radius)
             tgt_msg.distance_m = float(out.distance_m)
-            if best_det is not None:
+            if tracker_accepted and best_det is not None:
                 tgt_msg.confidence = float(best_det.confidence)
             else:
                 tgt_msg.confidence = float(

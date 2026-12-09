@@ -1,7 +1,7 @@
 # 卡尔曼滤波优化记录与后续路线 (`docs/kalman_optimization.md`)
 
 > 适用范围：`src/rv_autoaim`（Nano-A 自瞄链路）
-> 状态：**代码已改完，纯 NumPy 单元测试 26/26 通过；尚未做实车/仿真闭环标定。**
+> 状态：**代码已改完，纯 NumPy 单元测试 27/27 通过；尚未做实车/仿真闭环标定。**
 > 最后更新：2026-12-07
 
 ---
@@ -70,10 +70,13 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 ### 4. `solver/aim_and_fire_solver.py`：火控真正使用滤波器的时间/协方差
 
 - `dt_lead = state_age + pipeline_latency + t_fly`（三帧不动点迭代）；
-- 命中时刻云台角 = 当前角 + 实测 yaw/pitch 角速度 × `(pipeline_latency + t_fly)`；
+- 出膛时刻云台角 = 当前角 + 实测 yaw/pitch 角速度 × `pipeline_latency`
+  （弹丸出膛后云台转动不再改变弹道方向；目标角仍包含飞行时间）；
 - 俯仰窗口按装甲板半高投影随距离收紧：`min(pitch_window, atan2(0.5·H·scale, d) + margin)`；
 - 协方差门控：`σ_lateral ≤ max_aim_sigma_m` 且 `σ_yaw ≤ max_yaw_sigma_rad`；
-  用“当前状态”协方差，避免把 `q_vel/q_vyaw` 的机动先验当成估计误差而永远不开火；
+  使用“当前状态”1σ（配置注释已同步），避免把 `q_vel/q_vyaw` 的机动先验积分到命中时刻
+  而永远不开火；机动风险由窗口/限频控制；
+- 本地限频使用求解/发布时刻的单调时钟，不使用推理开始前的 `t0`；
 - 小陀螺模式/选板加迟滞；yaw 前馈加入 `r·ω` 切向项；
 - 本地限频 `min_fire_interval_sec`、连续窗口帧数 `fire_window_frames`；
 - `aim_point_world_m` 返回真实瞄准点（小陀螺模式为“正对本车”的过板点）。
@@ -89,7 +92,7 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 - `sentry_autoaim.yaml`：新增门限、自适应 Q、关联、时间基准、限频、迟滞、不确定度等参数；
 - `infantry/heavy`：补全 tracker/fire_control 覆盖项，并标注半径/延迟必须实测；
 - Web Monitor HUD 增加 `σ_xy / σ_yaw / NIS / Rej / dT_imu / dT_img`；
-- 新增 `src/rv_autoaim/test/test_trackers.py`（26 个用例），CI 增加单元测试步骤；
+- 新增 `src/rv_autoaim/test/test_trackers.py`（27 个用例），CI 增加单元测试步骤；
 - `rv_autoaim/__init__.py` 改为 PEP 562 惰性导出，纯滤波器测试不再需要 OpenCV/ROS。
 
 ---
@@ -102,7 +105,7 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 python -m unittest discover -s src/rv_autoaim/test -v
 ```
 
-当前结果：**26/26 OK**，覆盖：
+当前结果：**27/27 OK**，覆盖：
 
 - 静止目标：中心误差 <3 cm、速度 <0.08 m/s、半径 <2 cm；
 - 匀速平移：速度误差 <0.18 m/s；
@@ -114,6 +117,7 @@ python -m unittest discover -s src/rv_autoaim/test -v
 - 候选 ID 未确认时 `lost_sec` 超时会 reset，不保留旧目标；
 - 角速度初值：短缺口用累计时间、长缺口禁用、门限拒收不提交；
 - 大 `state_age` 由求解器限幅，不会在节点侧回退为 0；
+- 开火门控使用出膛时刻云台角预测（`pipeline_latency`），不使用命中时刻；
 - 0.2 s 遮挡：滑行后恢复；
 - NaN 观测：按丢帧处理；
 - 各向异性 R：径向方差 >4× 切向方差；
