@@ -1,6 +1,7 @@
 # ==============================================================================
 # infantry_autoaim.yaml —— 预留：2027 步兵机器人 (robovigor-2027-infantry) 单板直迁模板
 # 使用说明：步兵单板 Orin Nano 无 Nano-B 节点，autoaim_node 自动处于操作手辅助锁敌模式
+# 注意：步兵底盘尺寸/装甲半径与哨兵不同，default_radius_m 必须实测后填写。
 # ==============================================================================
 
 autoaim_node:
@@ -25,15 +26,34 @@ autoaim_node:
     tracker:
       type: "robot_ekf"
       max_lost_sec: 0.30
+      default_radius_m: 0.22              # TODO: 步兵实测/CAD 标定
+      odd_radius_ratio: 1.0
+      gate_chi2: 18.47
+      reject_reset_count: 5
+      target_id_confirm_frames: 2
+      assoc_gate_m: 0.85
+      adaptive_q: true
+      r_pixel_sigma_px: 1.0
+      max_yaw_rate_rad_s: 18.0
     ballistics:
       bullet_speed_default_mps: 23.5
       air_drag_coeff: 0.019
       min_effective_normal_mps: 12.0
       max_effective_range_m: 8.5
     fire_control:
-      pipeline_latency_sec: 0.016
+      pipeline_latency_sec: 0.008        # 图像就绪→出膛的命令通路延迟（需实车标定）
       anti_top_omega_thresh_rad_s: 2.2
+      spin_mode_hysteresis_rad_s: 0.25
+      plate_switch_hysteresis_rad: 0.10
       hit_window_scale: 0.80
+      pitch_window_rad: 0.030
+      pitch_margin_rad: 0.003
+      min_fire_interval_sec: 0.11
+      fire_window_frames: 2
+      max_yaw_sigma_rad: 0.12
+      max_aim_sigma_m: 0.12
+      max_state_age_sec: 0.20
+      gimbal_timeout_sec: 0.10
     web_monitor:
       enable: false
       port: 5000

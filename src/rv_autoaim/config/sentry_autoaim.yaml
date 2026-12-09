@@ -4,6 +4,14 @@
 #   - 17mm 弹丸初速上限 V0 = 25.0 m/s（超速立即锁枪 15s！额定调校 23.5 m/s）
 #   - 小装甲有效检测法向速度下限 = 12.0 m/s
 #   - 全场 1号重装 / 3号步兵 / 7号哨兵 100% 仅安装点阵屏小装甲模块 (135mm x 55mm)
+#
+# 【卡尔曼优化版参数说明】
+#   - pipeline_latency_sec 语义已改为“图像就绪→弹丸出膛”的命令通路延迟
+#     （串口 + 云台位置环 + 拨弹/发射），采图+推理耗时由节点用 header stamp 实测
+#     的 state_age 单独补偿；因此该值比旧版 0.018 小，需实车阶跃响应标定。
+#   - r_xyz / r_yaw 只在没有相机内参时作为退化回退；正常路径由
+#     r_pixel_sigma_px + 实测距离 + 重投影误差在线构造各向异性 R。
+#   - gate_chi2 = 18.47 对应 4 自由度 99.9%（EKF）；CV 分支内部按 3 自由度换算。
 # ==============================================================================
 
 autoaim_node:
@@ -35,21 +43,43 @@ autoaim_node:
       yaw_zero_bias_rad: 0.0000
       pitch_zero_bias_rad: 0.0000
 
-    # 3. 跟踪器参数 ("robot_ekf" 9维反小陀螺 EKF | "kalman_cv" 6维匀速保底 KF)
+    # 3. 跟踪器参数 ("robot_ekf" 10维连续相位反小陀螺 EKF | "kalman_cv" 6维匀速保底 KF)
     tracker:
       type: "robot_ekf"
       max_lost_sec: 0.35                  # 短暂遮挡保持预测外推最大时长
       armor_num: 4                        # 2027 3V3 全员 4 块对称小装甲板
-      default_radius_m: 0.25
+      default_radius_m: 0.25              # 首帧初始化半径先验，必须按车型实测/CAD 标定
+      odd_radius_ratio: 1.0               # r1 / r0；方型底盘=1.0，矩形底盘按长短轴填 0.85~0.95
       min_radius_m: 0.18
       max_radius_m: 0.36
+
+      # ---- 过程噪声：保留原量级，adaptive_q 会在机动时按 NIS 自动放大 ----
       q_pos: 0.05
       q_vel: 8.0
       q_yaw: 0.08
-      q_vyaw: 25.0
+      q_vyaw: 60.0                        # 角加速度过程噪声，兼顾 2027 变速小陀螺（25 会明显滞后）
       q_radius: 0.001
+
+      # ---- 观测噪声退化回退（有相机内参时由几何公式覆盖） ----
       r_xyz: 0.0025
       r_yaw: 0.02
+      r_pixel_sigma_px: 1.0               # 角点/关键点像素噪声 1σ（实测标定）
+      r_xyz_max: 0.0625                   # 位置 R 上限：σ ≤ 0.25 m
+      r_yaw_max: 0.36                     # 角度 R 上限：σ ≤ 0.6 rad
+
+      # ---- 鲁棒性 / 门限 ----
+      gate_chi2: 18.47                    # 4 自由度 99.9% 马氏门限
+      kf_gate_chi2: 16.27                 # 3 自由度 99.9% 马氏门限（kalman_cv 保底）
+      reject_reset_count: 5               # 连续拒收多少帧才重建
+      target_id_confirm_frames: 2         # 连续多少帧 ID 变化才换目标
+      assoc_gate_m: 0.85                  # 检测-预测装甲板关联门限 (m)
+      assoc_yaw_weight_m_per_rad: 0.15    # 关联时 1 rad 相位误差折算的等效米数
+
+      # ---- 自适应 Q / 物理约束 ----
+      adaptive_q: true
+      q_scale_min: 1.0                    # 自适应 Q 只放大不缩小，避免变速小陀螺时被 NIS 压出滞后
+      q_scale_max: 4.0
+      max_yaw_rate_rad_s: 18.0
 
     # 4. 弹道解算参数（已修复旧仓 sentry=12.0m/s 的致命错误！）
     ballistics:
@@ -63,13 +93,37 @@ autoaim_node:
 
     # 5. 超前预测、反小陀螺选板与动态窗口火控
     fire_control:
-      pipeline_latency_sec: 0.018         # 采图+推理+串口+云台机电响应总补偿延迟 (18ms)
-      anti_top_omega_thresh_rad_s: 2.2    # |v_yaw| > 2.2 rad/s 判定敌车开启小陀螺，启用选板择机开火
+      pipeline_latency_sec: 0.010         # 图像就绪→出膛的命令通路延迟（需实车标定）
+      max_state_age_sec: 0.20             # state_age 上限，防止异常时间戳导致超前量爆炸
+      anti_top_omega_thresh_rad_s: 2.2    # |v_yaw| > 2.2 rad/s 判定敌车开启小陀螺
+      spin_mode_hysteresis_rad_s: 0.25    # 小陀螺模式切换回差，防阈值附近抖动
       max_orient_angle_rad: 0.65          # 仅击打朝向角偏差 < 37° 的正面旋转装甲板
+      plate_switch_hysteresis_rad: 0.10   # 选板迟滞，防 45° 边界逐帧换板
       hit_window_scale: 0.75              # 装甲板半宽投影角窗口缩放因子（越小越准，越大射频越高）
-      pitch_window_rad: 0.030
-      command_deadband_rad: 0.0           # 唯一死区配置点（默认 0.0 交由电控位置环处理，严禁串口二次死区）
+      pitch_window_rad: 0.030             # 俯仰窗口绝对上限；实际窗口按距离自适应收紧
+      pitch_margin_rad: 0.003             # 弹道/机械容差
+      command_deadband_rad: 0.0           # 唯一死区配置点（默认 0.0 交由电控位置环处理）
+
+      # ---- 不确定度门控（协方差驱动，没把握就不开火） ----
+      # 注意：这里是“当前状态”1σ，不是命中时刻预测 1σ；不把 q_vel/q_vyaw 的机动
+      # 先验积分到 t_lead，否则远距离会长期无法开火。机动风险由窗口/限频控制。
+      max_yaw_sigma_rad: 0.12             # 当前状态相位 yaw 1σ 上限（约 6.9°）
+      max_aim_sigma_m: 0.12               # 当前状态横向位置 1σ 上限（12 cm）
+
+      # ---- 开火时序 / 限频 ----
+      min_fire_interval_sec: 0.11         # 本地点射限频 ≈ 9 Hz，防热量锁枪
+      fire_window_frames: 2               # 非小陀螺模式需连续 2 帧满足窗口
+      max_fire_lost_sec: 0.05
+      gimbal_timeout_sec: 0.10            # /gimbal/state 超时→fire=0、速度前馈=0 安全停机
+      min_tracked_frames: 2
+
+      # ---- 前馈 ----
+      max_yaw_rate_ff_rad_s: 20.0
+      use_gimbal_velocity_prediction: true
+
       default_patrol_scan_speed_rad_s: 1.4
+      patrol_pitch_rad: -0.06
+      hurt_pitch_rad: -0.05
 
     # 6. 赛前有线调试 Web Monitor
     web_monitor:

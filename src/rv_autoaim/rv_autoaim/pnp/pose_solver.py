@@ -53,6 +53,45 @@ def quat_to_rotmat(imu_quat_xyzw: Sequence[float]) -> np.ndarray:
     )
 
 
+def wrap_pi(angle: float) -> float:
+    """将角度归一化到 (-pi, +pi]。"""
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+def slerp_quat(
+    q0: Sequence[float], q1: Sequence[float], alpha: float
+) -> np.ndarray:
+    """四元数球面线性插值 (x, y, z, w)，用于按图像时间戳对齐 200Hz 云台 IMU。"""
+    a = np.asarray(q0, dtype=np.float64).reshape(4).copy()
+    b = np.asarray(q1, dtype=np.float64).reshape(4).copy()
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na < 1e-9 or nb < 1e-9:
+        return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    a /= na
+    b /= nb
+    t = float(np.clip(alpha, 0.0, 1.0))
+
+    dot = float(np.dot(a, b))
+    if dot < 0.0:
+        b = -b
+        dot = -dot
+    if dot > 0.9995:
+        out = a + t * (b - a)
+        out /= max(float(np.linalg.norm(out)), 1e-9)
+        return out
+
+    theta0 = math.acos(float(np.clip(dot, -1.0, 1.0)))
+    sin_theta0 = math.sin(theta0)
+    if sin_theta0 < 1e-9:
+        return a
+    s0 = math.sin((1.0 - t) * theta0) / sin_theta0
+    s1 = math.sin(t * theta0) / sin_theta0
+    out = s0 * a + s1 * b
+    out /= max(float(np.linalg.norm(out)), 1e-9)
+    return out
+
+
 @dataclass
 class ArmorPose3D:
     """单块装甲板在相机系与世界系下的完整三维位姿解算结果。"""
@@ -120,10 +159,18 @@ class ArmorPoseSolver:
         self,
         corners_px: np.ndarray,
         imu_quat_xyzw: Sequence[float] = (0.0, 0.0, 0.0, 1.0),
+        yaw_prior_rad: Optional[float] = None,
+        yaw_prior_period_rad: float = 0.0,
+        yaw_prior_weight: float = 0.0,
     ) -> Optional[ArmorPose3D]:
         """
         输入图像四角点 [TL, TR, BR, BL] 及云台 IMU 四元数 [qx, qy, qz, qw]，
         返回世界系三维位置、距离与装甲板外法线航向角。
+
+        yaw_prior_rad / yaw_prior_period_rad / yaw_prior_weight：
+            可选的时序先验（EKF 预测的参考板相位）。IPPE 双解在远距离容易翻转，
+            用“与预测相位（按 90° 取模）的偏差”作为额外代价可显著减少法向角跳变。
+            默认关闭，不影响离线调用。
         """
         img_pts = np.asarray(corners_px, dtype=np.float64).reshape(4, 2)
         if not np.all(np.isfinite(img_pts)):
@@ -174,13 +221,24 @@ class ArmorPoseSolver:
             reproj = float(reproj_errs[idx][0]) if reproj_errs is not None else 0.0
             # 综合重投影误差与地面装甲板 +15° 仰倾先验 (nz ≈ +0.259) 选择物理真实解
             pitch_prior_penalty = abs(float(n_world[2]) - self.expected_nz) * 4.0
-            cost = reproj + pitch_prior_penalty
+            armor_yaw = math.atan2(float(n_world[1]), float(n_world[0]))
+
+            yaw_prior_penalty = 0.0
+            if yaw_prior_rad is not None and yaw_prior_weight > 0.0:
+                diff = armor_yaw - float(yaw_prior_rad)
+                if yaw_prior_period_rad > 1e-6:
+                    half = 0.5 * float(yaw_prior_period_rad)
+                    diff = (diff + half) % float(yaw_prior_period_rad) - half
+                else:
+                    diff = wrap_pi(diff)
+                yaw_prior_penalty = float(yaw_prior_weight) * abs(float(diff))
+
+            cost = reproj + pitch_prior_penalty + yaw_prior_penalty
 
             if cost < best_cost:
                 best_cost = cost
                 p_gimbal_flu = R_FLU_FROM_OPT @ t_opt + self.cam_in_gimbal_flu_m
                 p_world = r_world_from_gimbal @ p_gimbal_flu
-                armor_yaw = math.atan2(float(n_world[1]), float(n_world[0]))
                 best_pose = ArmorPose3D(
                     pos_cam_opt_m=t_opt,
                     pos_world_m=p_world,

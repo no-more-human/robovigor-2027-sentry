@@ -2,6 +2,8 @@
 # heavy_autoaim.yaml —— 预留：2027 重装机器人 (robovigor-2027-heavy) 42mm 武器参数模板
 # 规则要点：42mm 初速上限 16.5 m/s，单发 10 金币 / +100 热量 / 200 伤害，有效法向 > 8.0 m/s
 # RL 扩展点：在重装仓库可将 solver_type 切换为 "residual_rl" (见 docs/future_rl_autoaim_plan.md)
+# 注意：42mm 飞行时间长、弹道弯曲大，pitch 窗口/飞行时间超前比 17mm 更敏感；
+#       重装底盘半径也必须按 CAD/实测填写，不能沿用哨兵 0.25 m。
 # ==============================================================================
 
 autoaim_node:
@@ -27,6 +29,15 @@ autoaim_node:
     tracker:
       type: "robot_ekf"
       max_lost_sec: 0.25
+      default_radius_m: 0.28              # TODO: 重装实测/CAD 标定
+      odd_radius_ratio: 0.92              # 矩形底盘长短轴先验，需实测修正
+      gate_chi2: 18.47
+      reject_reset_count: 5
+      target_id_confirm_frames: 2
+      assoc_gate_m: 0.95
+      adaptive_q: true
+      r_pixel_sigma_px: 1.2
+      max_yaw_rate_rad_s: 14.0
     ballistics:
       bullet_speed_default_mps: 15.6      # 42mm 上限 16.5 m/s，留 0.9m/s 安全裕度
       bullet_speed_min_mps: 12.0
@@ -35,9 +46,20 @@ autoaim_node:
       min_effective_normal_mps: 8.0       # 规则表 3-7：42mm 有效检测法向速度 > 8 m/s
       max_effective_range_m: 6.0
     fire_control:
-      pipeline_latency_sec: 0.022
+      pipeline_latency_sec: 0.014         # 42mm 拨弹/发射机构更慢，需实车标定
       anti_top_omega_thresh_rad_s: 2.0
+      spin_mode_hysteresis_rad_s: 0.25
+      plate_switch_hysteresis_rad: 0.10
       hit_window_scale: 0.50              # 42mm 极度惜弹，缩窄开火门限确保高命中率
+      pitch_window_rad: 0.035
+      pitch_margin_rad: 0.004
+      min_fire_interval_sec: 0.35         # 42mm 单发 +100 热量，本地强制降频
+      fire_window_frames: 2
+      max_yaw_sigma_rad: 0.10
+      max_aim_sigma_m: 0.10
+      max_state_age_sec: 0.25
+      gimbal_timeout_sec: 0.10
+      max_yaw_rate_ff_rad_s: 14.0
     web_monitor:
       enable: false
       port: 5000

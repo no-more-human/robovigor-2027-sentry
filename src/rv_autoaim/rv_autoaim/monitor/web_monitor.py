@@ -118,6 +118,12 @@ class WebDebugMonitor:
         bullet_speed_mps: float = 23.5,
         fire: int = 0,
         fps: float = 0.0,
+        tracker_sigma_m: float = 0.0,
+        yaw_sigma_rad: float = 0.0,
+        nis: float = 0.0,
+        rejected: int = 0,
+        imu_age_ms: float = 0.0,
+        state_age_ms: float = 0.0,
     ) -> Optional[np.ndarray]:
         if not self.enable:
             return None
@@ -152,6 +158,8 @@ class WebDebugMonitor:
         hud_lines = [
             f"FPS: {fps:5.1f} | V_bullet: {bullet_speed_mps:.1f} m/s",
             f"Dist: {distance_m:4.2f} m | Omega: {omega_rad_s:+.2f} rad/s",
+            f"Sigma_xy: {tracker_sigma_m * 100.0:4.1f} cm | Sigma_yaw: {yaw_sigma_rad * 57.2958:4.1f} deg",
+            f"NIS: {nis:5.2f} | Rej: {int(rejected):3d} | dT_imu: {imu_age_ms:4.1f} ms | dT_img: {state_age_ms:4.1f} ms",
             f"FIRE: {'PERMIT [1]' if fire else 'HOLD [0]'}",
         ]
         for i, text in enumerate(hud_lines):
@@ -161,7 +169,7 @@ class WebDebugMonitor:
                 (14, 30 + i * 28),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
-                (0, 80, 255) if (i == 2 and fire) else (80, 255, 160),
+                (0, 80, 255) if (i == 4 and fire) else (80, 255, 160),
                 2,
             )
 
