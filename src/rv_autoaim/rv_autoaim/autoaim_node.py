@@ -372,10 +372,16 @@ class AutoaimNode(Node):
         self._imu_buffer: List[Tuple[float, np.ndarray]] = []
         self._latest_quat = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
         self._latest_imu_stamp = 0.0
-        self._current_yaw_rad = 0.0
-        self._current_pitch_rad = 0.0
-        self._current_yaw_vel_rad_s = 0.0
-        self._current_pitch_vel_rad_s = 0.0
+        # 火控只消费同一条 GimbalState 消息的快照，避免多线程下 yaw/pitch/角速度
+        # 分别被不同回调更新，导致“半新半旧”的云台状态进入开火许可。
+        self._gimbal_snapshot = (
+            0.0,
+            self._latest_quat.copy(),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        )
         self._last_imu_age_sec = 0.0
         self._last_state_age_sec = 0.0
 
@@ -445,6 +451,7 @@ class AutoaimNode(Node):
             stamp = self.get_clock().now().nanoseconds * 1e-9
 
         with self._imu_lock:
+            accepted = False
             if self._imu_buffer and stamp < self._imu_buffer[-1][0]:
                 # 乱序旧包直接丢弃，避免把时间轴拉回过去
                 pass
@@ -455,14 +462,28 @@ class AutoaimNode(Node):
                     self._imu_buffer.append((stamp, quat))
                 if len(self._imu_buffer) > 256:
                     del self._imu_buffer[:-256]
-            self._latest_quat = quat
-            self._latest_imu_stamp = stamp
+                self._latest_quat = quat
+                self._latest_imu_stamp = stamp
+                self._gimbal_snapshot = (
+                    stamp,
+                    quat.copy(),
+                    float(msg.yaw_imu_rad),
+                    float(msg.pitch_imu_rad),
+                    float(msg.yaw_vel_rad_s),
+                    float(msg.pitch_vel_rad_s),
+                )
+                accepted = True
 
-        self._current_yaw_rad = float(msg.yaw_imu_rad)
-        self._current_pitch_rad = float(msg.pitch_imu_rad)
-        self._current_yaw_vel_rad_s = float(msg.yaw_vel_rad_s)
-        self._current_pitch_vel_rad_s = float(msg.pitch_vel_rad_s)
-        self.projectile.update_measured_speed(float(msg.bullet_speed_mps))
+        if accepted:
+            self.projectile.update_measured_speed(float(msg.bullet_speed_mps))
+
+    def _read_gimbal_snapshot(
+        self,
+    ) -> Tuple[float, np.ndarray, float, float, float, float]:
+        """读取同一条 GimbalState 的一致性快照 (stamp, quat, yaw, pitch, yaw_vel, pitch_vel)。"""
+        with self._imu_lock:
+            stamp, quat, yaw, pitch, yaw_vel, pitch_vel = self._gimbal_snapshot
+            return stamp, quat.copy(), yaw, pitch, yaw_vel, pitch_vel
 
     def _quat_at(self, stamp_sec: float) -> Tuple[np.ndarray, float]:
         """按图像时间戳插值云台姿态；返回 (quat_xyzw, 时间差绝对值 s)。"""
@@ -706,6 +727,17 @@ class AutoaimNode(Node):
         state_age = self._estimate_state_age_sec(image_stamp)
         self._last_state_age_sec = state_age
 
+        # 火控使用一条完整云台消息的快照（yaw/pitch/角速度同源），位姿仍用图像
+        # 时间戳插值；两者通过 state_age / solve_time 对齐到同一决策时刻。
+        (
+            _,
+            _,
+            gimbal_yaw_rad,
+            gimbal_pitch_rad,
+            gimbal_yaw_vel_rad_s,
+            gimbal_pitch_vel_rad_s,
+        ) = self._read_gimbal_snapshot()
+
         # 火控限频必须使用“即将求解/发布”的单调时刻，而不是推理前的 t0；
         # t0 仍用于帧间隔/FPS，避免推理耗时波动导致开火间隔被提前消耗。
         solve_time = time.perf_counter()
@@ -723,13 +755,13 @@ class AutoaimNode(Node):
         if self._tracker_type == "kalman_cv":
             out = self.aim_solver.solve_cv(
                 self.kf_cv,
-                self._current_yaw_rad,
-                self._current_pitch_rad,
+                gimbal_yaw_rad,
+                gimbal_pitch_rad,
                 solve_time,
                 self._directive,
                 state_age_sec=state_age,
-                current_yaw_vel_rad_s=self._current_yaw_vel_rad_s,
-                current_pitch_vel_rad_s=self._current_pitch_vel_rad_s,
+                current_yaw_vel_rad_s=gimbal_yaw_vel_rad_s,
+                current_pitch_vel_rad_s=gimbal_pitch_vel_rad_s,
             )
             center_world = self.kf_cv.position
             vel_world = self.kf_cv.velocity
@@ -741,13 +773,13 @@ class AutoaimNode(Node):
         else:
             out = self.aim_solver.solve_ekf(
                 self.ekf,
-                self._current_yaw_rad,
-                self._current_pitch_rad,
+                gimbal_yaw_rad,
+                gimbal_pitch_rad,
                 solve_time,
                 self._directive,
                 state_age_sec=state_age,
-                current_yaw_vel_rad_s=self._current_yaw_vel_rad_s,
-                current_pitch_vel_rad_s=self._current_pitch_vel_rad_s,
+                current_yaw_vel_rad_s=gimbal_yaw_vel_rad_s,
+                current_pitch_vel_rad_s=gimbal_pitch_vel_rad_s,
             )
             center_world = self.ekf.center_position
             vel_world = self.ekf.center_velocity

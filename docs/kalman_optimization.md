@@ -54,6 +54,8 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 
 1. **IMU 时间对齐**：缓存最近 256 帧 `(stamp, quat)`，按图像 `header.stamp` 做 SLERP；
    `MultiThreadedExecutor(2)` + 独立 callback group，避免 200 Hz 云台回调被推理阻塞。
+   火控只读取同一条 `GimbalState` 的原子快照（yaw/pitch/角速度同源），位姿仍用图像时间戳
+   插值；两者分别代表“图像时刻”和“求解时刻”，通过 `state_age` / `solve_time` 对齐。
 2. **检测关联**：不再只按“画面中心最近”，而是先与 EKF 预测的 4 块装甲板做
    `3D 距离 + 0.15·相位差` 关联，门限 `0.85 m`；旧目标连续丢失 ≥50 ms 才允许锁新目标。
 3. **state_age**：在检测 + IPPE PnP + 跟踪器更新**全部完成后**再计算 `now_ros − image_stamp`，
