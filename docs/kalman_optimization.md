@@ -69,8 +69,9 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
    `confidence` 随丢帧指数衰减。
 7. **source_timestamp**：写入图像回调开始时的 `perf_counter()`，**不是相机采图时间**；
    `GimbalCmd.msg` 虽声明为“相机采图单调时钟时间戳”，但 `camera_node.py` 当前未保留
-   采图时间，因此该字段无法计入“采图→回调开始”的延迟。图像 header 时间只用于 IMU 插值
-   与 `state_age`。
+   采图时间，因此该字段无法计入“采图→回调开始”的延迟。图像 header 时间还用于：
+   IMU 姿态插值、`state_age` 计算，以及用相邻帧 header 时间戳计算 `dt` 并传给
+   EKF/CV 跟踪器，作为预测步长和 `lost_sec` 丢失计时依据。
 8. **安全停机**：`/gimbal/state` 无样本或超过 `gimbal_timeout_sec`（默认 0.10 s）时，
    不把求解结果发给 `GimbalCmd`，改为 `mode=0 / fire=0 / 速度前馈=0 / 不锁定目标`；
    `SentryVisionCtrl.force_ceasefire` 与最终发布共用同一短锁，发布前复核停火状态与
