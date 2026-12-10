@@ -941,17 +941,20 @@ class AutoaimNode(Node):
                 if gimbal_stamp > 0.0
                 else float("inf")
             )
-            _, _, _, _, _, _, publish_attitude_valid = self._read_gimbal_snapshot()
-            if not (
-                publish_attitude_valid
-                and 0.0 <= decision_age_sec <= self._gimbal_timeout_sec
-            ):
-                publish_invalid = True
-            else:
-                if self._directive.force_ceasefire:
-                    out.fire = 0
-                cmd_msg.fire = int(out.fire)
-                self._cmd_pub.publish(cmd_msg)
+            # 姿态有效性撤销与最终发布必须共用 _imu_lock：不能在读完后释放锁，
+            # 否则云台回调可以在检查和 publish 之间把 valid 置 false。
+            with self._imu_lock:
+                publish_attitude_valid = bool(self._gimbal_attitude_valid)
+                if not (
+                    publish_attitude_valid
+                    and 0.0 <= decision_age_sec <= self._gimbal_timeout_sec
+                ):
+                    publish_invalid = True
+                else:
+                    if self._directive.force_ceasefire:
+                        out.fire = 0
+                    cmd_msg.fire = int(out.fire)
+                    self._cmd_pub.publish(cmd_msg)
 
         if publish_invalid:
             self.aim_solver.reset_fire_readiness()
