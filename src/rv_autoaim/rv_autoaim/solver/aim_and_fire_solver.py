@@ -88,6 +88,7 @@ class BaseAimAndFireSolver(ABC):
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
         measurement_updated: bool = False,
+        gimbal_age_sec: float = 0.0,
     ) -> AimControlOutput:
         raise NotImplementedError
 
@@ -359,6 +360,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
         measurement_updated: bool = False,
+        gimbal_age_sec: float = 0.0,
     ) -> AimControlOutput:
         ctrl = (
             directive
@@ -461,7 +463,9 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
 
         # Step 5: 出膛时刻的云台角预测（当前角 + 实测角速度 * 命令通路延迟）
         # 弹丸在 pipeline_latency_sec 后离开枪口；此后云台转动不再改变弹道方向。
-        horizon = self.pipeline_latency_sec
+        # 云台快照 A 在求解开始时已有 gimbal_age_sec 的年龄；先外推到当前求解时刻，
+        # 再加命令通路延迟，得到真正的出膛时刻。
+        horizon = max(0.0, float(gimbal_age_sec)) + self.pipeline_latency_sec
         yaw_at_exit = self._predicted_gimbal_angle(
             current_yaw_rad, current_yaw_vel_rad_s, horizon
         )
@@ -535,6 +539,7 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         current_yaw_vel_rad_s: float = 0.0,
         current_pitch_vel_rad_s: float = 0.0,
         measurement_updated: bool = False,
+        gimbal_age_sec: float = 0.0,
     ) -> AimControlOutput:
         """适配 6 维保底 KalmanCV3D 的超前弹道与动态窗口火控接口。
 
@@ -585,7 +590,9 @@ class TraditionalAimSolver(BaseAimAndFireSolver):
         sigma_angle = float(sigma_pos / d_eff)
         uncertainty_ok = sigma_pos <= self.max_aim_sigma_m
 
-        horizon = self.pipeline_latency_sec
+        # 云台快照 A 在求解开始时已有 gimbal_age_sec 的年龄；先外推到当前求解时刻，
+        # 再加命令通路延迟，得到真正的出膛时刻。
+        horizon = max(0.0, float(gimbal_age_sec)) + self.pipeline_latency_sec
         yaw_at_exit = self._predicted_gimbal_angle(
             current_yaw_rad, current_yaw_vel_rad_s, horizon
         )

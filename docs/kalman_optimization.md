@@ -67,7 +67,8 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
    “切到 kalman_cv 后调参全失效”的问题。
 6. **ArmorTarget**：补齐 `target_yaw_rad`；`locked` 在丢帧 >100 ms 后置 false；
    `confidence` 随丢帧指数衰减。
-7. **source_timestamp**：改为图像 `header.stamp`，可用于端到端延迟统计。
+7. **source_timestamp**：统一使用 `perf_counter()` 单调时钟，与 `GimbalCmd.msg` 的
+   “相机采图单调时钟时间戳”声明一致；图像 header 时间只用于 IMU 插值与 `state_age`。
 8. **安全停机**：`/gimbal/state` 无样本或超过 `gimbal_timeout_sec`（默认 0.10 s）时，
    不把求解结果发给 `GimbalCmd`，改为 `mode=0 / fire=0 / 速度前馈=0 / 不锁定目标`；
    `SentryVisionCtrl.force_ceasefire` 与最终发布共用同一短锁，发布前复核停火状态与
@@ -79,8 +80,9 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
 ### 4. `solver/aim_and_fire_solver.py`：火控真正使用滤波器的时间/协方差
 
 - `dt_lead = state_age + pipeline_latency + t_fly`（三帧不动点迭代）；
-- 出膛时刻云台角 = 当前角 + 实测 yaw/pitch 角速度 × `pipeline_latency`
-  （弹丸出膛后云台转动不再改变弹道方向；目标角仍包含飞行时间）；
+- 出膛时刻云台角 = 当前角 + 实测 yaw/pitch 角速度 × `(gimbal_age_sec + pipeline_latency)`
+  （先把快照 A 外推到求解时刻，再加命令通路延迟；弹丸出膛后云台转动不再改变弹道方向；
+  目标角仍包含飞行时间）；
 - 当前帧未接受有效观测时 `measurement_updated=False`：仍可输出滑行轨迹用于显示，
   但强制 `fire=0` 并清零连续许可计数；
 - 俯仰窗口按装甲板半高投影随距离收紧：`min(pitch_window, atan2(0.5·H·scale, d) + margin)`；

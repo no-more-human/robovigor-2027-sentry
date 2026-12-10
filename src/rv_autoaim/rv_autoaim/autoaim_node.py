@@ -387,6 +387,7 @@ class AutoaimNode(Node):
             0.0,
             0.0,
         )
+        self._gimbal_attitude_valid = False
         self._last_imu_age_sec = 0.0
         self._last_state_age_sec = 0.0
 
@@ -447,8 +448,10 @@ class AutoaimNode(Node):
         quat = np.asarray([float(v) for v in msg.imu_quat], dtype=np.float64).reshape(4)
         norm = float(np.linalg.norm(quat))
         if not np.all(np.isfinite(quat)) or norm < 1e-9:
-            # 全零/NaN/极小四元数表示姿态不可用：不要用单位姿态装作有效样本，
-            # 也不刷新快照时间戳；后续有效样本再恢复。
+            # 全零/NaN/极小四元数表示姿态不可用：立即撤销控制许可，不用单位姿态
+            # 装作有效样本，也不刷新快照时间戳；后续有效样本再恢复。
+            with self._imu_lock:
+                self._gimbal_attitude_valid = False
             return
         quat = quat / norm
 
@@ -478,6 +481,7 @@ class AutoaimNode(Node):
                     float(msg.yaw_vel_rad_s),
                     float(msg.pitch_vel_rad_s),
                 )
+                self._gimbal_attitude_valid = True
                 accepted = True
 
         if accepted:
@@ -485,26 +489,34 @@ class AutoaimNode(Node):
 
     def _read_gimbal_snapshot(
         self,
-    ) -> Tuple[float, np.ndarray, float, float, float, float]:
-        """读取同一条 GimbalState 的一致性快照 (stamp, quat, yaw, pitch, yaw_vel, pitch_vel)。"""
+    ) -> Tuple[float, np.ndarray, float, float, float, float, bool]:
+        """读取同一条 GimbalState 的一致性快照及姿态有效性。"""
         with self._imu_lock:
             stamp, quat, yaw, pitch, yaw_vel, pitch_vel = self._gimbal_snapshot
-            return stamp, quat.copy(), yaw, pitch, yaw_vel, pitch_vel
+            return (
+                stamp,
+                quat.copy(),
+                yaw,
+                pitch,
+                yaw_vel,
+                pitch_vel,
+                bool(self._gimbal_attitude_valid),
+            )
 
-    def _quat_at(self, stamp_sec: float) -> Tuple[np.ndarray, float]:
-        """按图像时间戳插值云台姿态；返回 (quat_xyzw, 时间差绝对值 s)。"""
+    def _quat_at(self, stamp_sec: float) -> Tuple[np.ndarray, float, bool]:
+        """按图像时间戳插值云台姿态；返回 (quat_xyzw, 时间差绝对值 s, 姿态是否有效)。"""
         with self._imu_lock:
             buf = list(self._imu_buffer)
             latest = self._latest_quat.copy()
 
         if not buf:
-            return latest, 0.0
+            return latest, 0.0, False
         if not math.isfinite(stamp_sec) or stamp_sec <= 0.0:
-            return latest, 0.0
+            return latest, 0.0, True
         if stamp_sec <= buf[0][0]:
-            return buf[0][1].copy(), float(buf[0][0] - stamp_sec)
+            return buf[0][1].copy(), float(buf[0][0] - stamp_sec), True
         if stamp_sec >= buf[-1][0]:
-            return buf[-1][1].copy(), float(stamp_sec - buf[-1][0])
+            return buf[-1][1].copy(), float(stamp_sec - buf[-1][0]), True
 
         lo, hi = 0, len(buf) - 1
         while hi - lo > 1:
@@ -516,9 +528,9 @@ class AutoaimNode(Node):
         t0, q0 = buf[lo]
         t1, q1 = buf[hi]
         if t1 - t0 <= 1e-9:
-            return q1.copy(), 0.0
+            return q1.copy(), 0.0, True
         alpha = (stamp_sec - t0) / (t1 - t0)
-        return slerp_quat(q0, q1, alpha), 0.5 * float(t1 - t0)
+        return slerp_quat(q0, q1, alpha), 0.5 * float(t1 - t0), True
 
     def _on_vision_ctrl(self, msg: SentryVisionCtrl) -> None:
         raw_scan_speed = float(msg.scan_speed_rad_s)
@@ -691,7 +703,6 @@ class AutoaimNode(Node):
 
     def _publish_safe_stop(
         self,
-        image_stamp_sec: float,
         fallback_time_sec: float,
         yaw_rad: float,
         pitch_rad: float,
@@ -715,9 +726,8 @@ class AutoaimNode(Node):
         cmd_msg.fire = int(GimbalCmd.FIRE_OFF)
         cmd_msg.target_id = 0
         cmd_msg.target_distance_m = 0.0
-        cmd_msg.source_timestamp = float(
-            image_stamp_sec if image_stamp_sec > 0.0 else fallback_time_sec
-        )
+        # 与正常发布一致：source_timestamp 使用 perf_counter 单调时钟
+        cmd_msg.source_timestamp = float(fallback_time_sec)
         self._cmd_pub.publish(cmd_msg)
 
         tgt_msg = ArmorTarget()
@@ -759,8 +769,12 @@ class AutoaimNode(Node):
 
         image_stamp = self._stamp_to_sec(msg.header.stamp)
 
-        imu_quat, imu_age = self._quat_at(image_stamp)
+        imu_quat, imu_age, imu_valid = self._quat_at(image_stamp)
         self._last_imu_age_sec = imu_age
+        if not imu_valid:
+            # 帧处理开始时没有有效姿态：不能用单位姿态生成瞄准指令，只发停机输出。
+            self._publish_safe_stop(t0, 0.0, 0.0, "no valid IMU attitude at frame start")
+            return
 
         frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
         enemy_color_id = 2 if self._self_color_id == 1 else 1
@@ -806,16 +820,19 @@ class AutoaimNode(Node):
             gimbal_pitch_rad,
             gimbal_yaw_vel_rad_s,
             gimbal_pitch_vel_rad_s,
+            gimbal_attitude_valid,
         ) = self._read_gimbal_snapshot()
         now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
         gimbal_age_sec = (
             float(now_ros_sec - gimbal_stamp) if gimbal_stamp > 0.0 else float("inf")
         )
-        gimbal_valid = 0.0 <= gimbal_age_sec <= self._gimbal_timeout_sec
+        gimbal_valid = (
+            gimbal_attitude_valid
+            and 0.0 <= gimbal_age_sec <= self._gimbal_timeout_sec
+        )
         if not gimbal_valid:
             self.aim_solver.reset_fire_readiness()
             self._publish_safe_stop(
-                image_stamp,
                 t0,
                 gimbal_yaw_rad,
                 gimbal_pitch_rad,
@@ -858,6 +875,7 @@ class AutoaimNode(Node):
                 current_yaw_vel_rad_s=gimbal_yaw_vel_rad_s,
                 current_pitch_vel_rad_s=gimbal_pitch_vel_rad_s,
                 measurement_updated=measurement_updated,
+                gimbal_age_sec=gimbal_age_sec,
             )
             center_world = self.kf_cv.position
             vel_world = self.kf_cv.velocity
@@ -877,6 +895,7 @@ class AutoaimNode(Node):
                 current_yaw_vel_rad_s=gimbal_yaw_vel_rad_s,
                 current_pitch_vel_rad_s=gimbal_pitch_vel_rad_s,
                 measurement_updated=measurement_updated,
+                gimbal_age_sec=gimbal_age_sec,
             )
             center_world = self.ekf.center_position
             vel_world = self.ekf.center_velocity
@@ -904,7 +923,9 @@ class AutoaimNode(Node):
         cmd_msg.pitch_vel_ff_rad_s = float(out.pitch_vel_ff_rad_s)
         cmd_msg.target_id = int(target_id)
         cmd_msg.target_distance_m = float(out.distance_m)
-        cmd_msg.source_timestamp = float(image_stamp if image_stamp > 0.0 else t0)
+        # GimbalCmd.msg 声明为“相机采图单调时钟时间戳”，统一使用 perf_counter；
+        # 图像 header 时间只在内部用于 IMU 插值/state_age。
+        cmd_msg.source_timestamp = float(t0)
         # 停火状态与最终发布共享同一个短临界区：即使 SentryVisionCtrl 在求解后
         # 才到达，也不能把基于旧 directive 的 fire=1 发出去。
         #
@@ -920,7 +941,11 @@ class AutoaimNode(Node):
                 if gimbal_stamp > 0.0
                 else float("inf")
             )
-            if not (0.0 <= decision_age_sec <= self._gimbal_timeout_sec):
+            _, _, _, _, _, _, publish_attitude_valid = self._read_gimbal_snapshot()
+            if not (
+                publish_attitude_valid
+                and 0.0 <= decision_age_sec <= self._gimbal_timeout_sec
+            ):
                 publish_invalid = True
             else:
                 if self._directive.force_ceasefire:
@@ -931,7 +956,6 @@ class AutoaimNode(Node):
         if publish_invalid:
             self.aim_solver.reset_fire_readiness()
             self._publish_safe_stop(
-                image_stamp,
                 t0,
                 gimbal_yaw_rad,
                 gimbal_pitch_rad,
