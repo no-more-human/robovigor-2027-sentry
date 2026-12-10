@@ -72,6 +72,17 @@ hx = [xc + r_k*cos(plate_yaw), yc + r_k*sin(plate_yaw), zc, plate_yaw]
    采图时间，因此该字段无法计入“采图→回调开始”的延迟。图像 header 时间还用于：
    IMU 姿态插值、`state_age` 计算，以及用相邻帧 header 时间戳计算 `dt` 并传给
    EKF/CV 跟踪器，作为预测步长和 `lost_sec` 丢失计时依据。
+
+   实际 `dt` 规则（`_compute_frame_dt`）：
+   - 首帧固定使用 `dt = 0.01 s`，没有 `perf_counter()` 间隔；
+   - header 时间戳无效（非有限值或 `<= 0`）时，使用 `perf_counter()` 间隔，并清空
+     上一帧 header 时间戳，下一帧仍回退 `perf_counter()`；
+   - 相邻 header 差值不在 `(0, 5.0]` 秒内时，使用 `perf_counter()` 间隔；
+   - 最终 `dt` 限制在 `[0.0001, 0.2]` 秒。
+
+   跟踪器在无观测时把 `dt` 累加到 `lost_sec`，因此排查丢失计时必须按**限幅后的 `dt`**
+   计算，而不是按实际帧间隔推算。例如相邻两帧 header 间隔 1 s 且第二帧缺测时，
+   `lost_sec` 只增加 0.2 s，默认 `max_lost_sec=0.35` 不会因此触发重置。
 8. **安全停机**：`/gimbal/state` 无样本或超过 `gimbal_timeout_sec`（默认 0.10 s）时，
    不把求解结果发给 `GimbalCmd`，改为 `mode=0 / fire=0 / 速度前馈=0 / 不锁定目标`；
    `SentryVisionCtrl.force_ceasefire` 与最终发布共用同一短锁，发布前复核停火状态与
