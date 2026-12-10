@@ -12,7 +12,7 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 
@@ -27,17 +27,32 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("source_type", default_value="galaxy"),
             DeclareLaunchArgument("serial_port", default_value="/dev/rv_gimbal"),
             DeclareLaunchArgument("enable_web", default_value="false"),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(cam_share / "launch" / "camera.launch.py")),
-                launch_arguments={"source_type": LaunchConfiguration("source_type")}.items(),
+            GroupAction(
+                scoped=True,
+                actions=[
+                    IncludeLaunchDescription(
+                        PythonLaunchDescriptionSource(str(cam_share / "launch" / "camera.launch.py")),
+                        launch_arguments={"source_type": LaunchConfiguration("source_type")}.items(),
+                    ),
+                ],
             ),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(aim_share / "launch" / "autoaim.launch.py")),
-                launch_arguments={"enable_web": LaunchConfiguration("enable_web")}.items(),
+            GroupAction(
+                scoped=True,
+                actions=[
+                    IncludeLaunchDescription(
+                        PythonLaunchDescriptionSource(str(aim_share / "launch" / "autoaim.launch.py")),
+                        launch_arguments={"enable_web": LaunchConfiguration("enable_web")}.items(),
+                    ),
+                ],
             ),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(ser_share / "launch" / "gimbal_bridge.launch.py")),
-                launch_arguments={"serial_port": LaunchConfiguration("serial_port")}.items(),
+            GroupAction(
+                scoped=True,
+                actions=[
+                    IncludeLaunchDescription(
+                        PythonLaunchDescriptionSource(str(ser_share / "launch" / "gimbal_bridge.launch.py")),
+                        launch_arguments={"serial_port": LaunchConfiguration("serial_port")}.items(),
+                    ),
+                ],
             ),
         ]
     )

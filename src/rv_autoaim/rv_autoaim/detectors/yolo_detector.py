@@ -38,7 +38,7 @@ class YoloArmorDetector(BaseArmorDetector):
         min_lightbar_brightness: int = 110,
     ) -> None:
         self.model_path = Path(model_path)
-        self.backend = backend.lower()
+        self.backend = backend.strip().lower()
         self.conf_threshold = float(conf_threshold)
         self.nms_threshold = float(nms_threshold)
         self.enable_lightbar_refiner = bool(enable_lightbar_refiner)
@@ -58,6 +58,11 @@ class YoloArmorDetector(BaseArmorDetector):
         return {}
 
     def _init_session(self) -> None:
+        if self.backend == "lightbar_only":
+            self._session = None
+            self._active_backend = "lightbar_only"
+            return
+
         if not self.model_path.is_file():
             raise FileNotFoundError(f"未找到模型权重文件: {self.model_path}")
 
