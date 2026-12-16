@@ -30,6 +30,9 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("source_type", default_value="galaxy"),
             DeclareLaunchArgument("serial_port", default_value="/dev/rv_gimbal"),
             DeclareLaunchArgument("enable_web", default_value="false"),
+            DeclareLaunchArgument(
+                "params_file", default_value=str(aim_share / "config" / "sentry_autoaim.yaml")
+            ),
             DeclareLaunchArgument("direct_capture", default_value="true"),
             # 仅在 direct_capture:=false 时启动独立 camera_node（离线视频回放/独立相机调试）
             GroupAction(
@@ -48,7 +51,7 @@ def generate_launch_description() -> LaunchDescription:
                 name="autoaim_node",
                 output="screen",
                 parameters=[
-                    str(aim_share / "config" / "sentry_autoaim.yaml"),
+                    LaunchConfiguration("params_file"),
                     {
                         "web_monitor.enable": ParameterValue(
                             LaunchConfiguration("enable_web"), value_type=bool

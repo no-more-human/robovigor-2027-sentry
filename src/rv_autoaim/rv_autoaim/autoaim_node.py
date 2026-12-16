@@ -1102,15 +1102,21 @@ class AutoaimNode(Node):
 
     def destroy_node(self) -> bool:
         self._capture_stop_event.set()
+        capture_still_alive = False
         if self._capture_thread is not None and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.0)
+            capture_still_alive = self._capture_thread.is_alive()
         if self._camera_driver is not None:
             try:
                 self._camera_driver.stop()
             except Exception:
                 pass
             self._camera_driver = None
-        if hasattr(self, "detector") and hasattr(self.detector, "close"):
+        if capture_still_alive:
+            self.get_logger().warn(
+                "Direct capture thread did not exit within 1.0s; skipping detector.close() to avoid CUDA UAF"
+            )
+        elif hasattr(self, "detector") and hasattr(self.detector, "close"):
             try:
                 self.detector.close()
             except Exception:

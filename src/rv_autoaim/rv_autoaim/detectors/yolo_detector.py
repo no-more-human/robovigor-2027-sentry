@@ -172,15 +172,17 @@ class _TensorRT10Runner:
             self.close()
             raise
 
-    def _cuda_check(self, err: int, op: str) -> None:
-        if err == 0:
-            return
-        msg = ""
+    def _cuda_error_str(self, err: int) -> str:
         if hasattr(self._cudart, "cudaGetErrorString"):
             raw = self._cudart.cudaGetErrorString(err)
             if raw:
-                msg = f" ({raw.decode('utf-8', errors='replace')})"
-        raise RuntimeError(f"CUDA {op} 失败: code={err}{msg}")
+                return f" ({raw.decode('utf-8', errors='replace')})"
+        return ""
+
+    def _cuda_check(self, err: int, op: str) -> None:
+        if err == 0:
+            return
+        raise RuntimeError(f"CUDA {op} 失败: code={err}{self._cuda_error_str(err)}")
 
     def _alloc_device(self, nbytes: int, tensor_name: str) -> ctypes.c_void_p:
         ptr = ctypes.c_void_p()
@@ -247,17 +249,29 @@ class _TensorRT10Runner:
             for ptr in getattr(self, "_device_ptrs", []):
                 if ptr and ptr.value:
                     try:
-                        cudart.cudaFree(ptr)
-                    except Exception:
-                        pass
+                        err = int(cudart.cudaFree(ptr))
+                        if err != 0:
+                            _LOGGER.warning(
+                                "CUDA cudaFree 失败: code=%d%s",
+                                err,
+                                self._cuda_error_str(err),
+                            )
+                    except Exception as exc:
+                        _LOGGER.warning("CUDA cudaFree 异常: %s", exc)
             self._device_ptrs = []
 
             stream = getattr(self, "_stream", None)
             if stream and stream.value:
                 try:
-                    cudart.cudaStreamDestroy(stream)
-                except Exception:
-                    pass
+                    err = int(cudart.cudaStreamDestroy(stream))
+                    if err != 0:
+                        _LOGGER.warning(
+                            "CUDA cudaStreamDestroy 失败: code=%d%s",
+                            err,
+                            self._cuda_error_str(err),
+                        )
+                except Exception as exc:
+                    _LOGGER.warning("CUDA cudaStreamDestroy 异常: %s", exc)
                 self._stream = ctypes.c_void_p()
 
         self._context = None
