@@ -9,12 +9,24 @@ autoaim_node:
     robot_type: "infantry"
     default_self_color: "red"
     detector:
-      backend: "auto"
+      backend: "auto"                     # "auto" (优先同目录 .engine / _fp16.engine -> ONNXRuntime) | "tensorrt" | "onnx" | "lightbar_only"
       model_path: "models/armor_detector/best_256n_legacy2026.onnx"
       labels_yaml: "models/armor_detector/labels_2027.yaml"
       conf_threshold: 0.45
       enable_lightbar_refiner: true
       min_lightbar_brightness: 110
+    camera:
+      direct_capture: false               # 默认 false 兼容离线视频/仿真；实车直采时设为 true
+      serial_number: ""
+      width: 1280
+      height: 1024
+      fps: 200.0
+      exposure_us: 2500.0
+      gain_db: 10.0
+      wb_red: 1.52
+      wb_green: 1.00
+      wb_blue: 1.38
+      rotate_180: false
     geometry:
       small_armor_width_m: 0.135
       small_armor_height_m: 0.055

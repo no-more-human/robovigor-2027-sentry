@@ -13,8 +13,11 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.conditions import UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -27,8 +30,11 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("source_type", default_value="galaxy"),
             DeclareLaunchArgument("serial_port", default_value="/dev/rv_gimbal"),
             DeclareLaunchArgument("enable_web", default_value="false"),
+            DeclareLaunchArgument("direct_capture", default_value="true"),
+            # 仅在 direct_capture:=false 时启动独立 camera_node（离线视频回放/独立相机调试）
             GroupAction(
                 scoped=True,
+                condition=UnlessCondition(LaunchConfiguration("direct_capture")),
                 actions=[
                     IncludeLaunchDescription(
                         PythonLaunchDescriptionSource(str(cam_share / "launch" / "camera.launch.py")),
@@ -36,13 +42,21 @@ def generate_launch_description() -> LaunchDescription:
                     ),
                 ],
             ),
-            GroupAction(
-                scoped=True,
-                actions=[
-                    IncludeLaunchDescription(
-                        PythonLaunchDescriptionSource(str(aim_share / "launch" / "autoaim.launch.py")),
-                        launch_arguments={"enable_web": LaunchConfiguration("enable_web")}.items(),
-                    ),
+            Node(
+                package="rv_autoaim",
+                executable="autoaim_node",
+                name="autoaim_node",
+                output="screen",
+                parameters=[
+                    str(aim_share / "config" / "sentry_autoaim.yaml"),
+                    {
+                        "web_monitor.enable": ParameterValue(
+                            LaunchConfiguration("enable_web"), value_type=bool
+                        ),
+                        "camera.direct_capture": ParameterValue(
+                            LaunchConfiguration("direct_capture"), value_type=bool
+                        ),
+                    },
                 ],
             ),
             GroupAction(
