@@ -12,6 +12,7 @@
 """
 from dataclasses import dataclass
 import math
+import threading
 from typing import Optional, Sequence
 
 import numpy as np
@@ -66,53 +67,56 @@ class ProjectileSolver:
         # 可疑突变确认记忆：最近一次可疑测量值与连续同向计数
         self._pending_measured_mps: Optional[float] = None
         self._pending_count: int = 0
+        # 串行化“读取当前估计→待确认门控→提交 EMA”的完整状态更新过程
+        self._speed_lock = threading.Lock()
 
     def update_measured_speed(self, measured_mps: float, alpha: float = 0.25) -> float:
         """融合下位机实测弹速（合法性校验、可疑突变门控与指数移动平均平滑）。"""
-        try:
-            measured = float(measured_mps)
-        except (TypeError, ValueError):
-            return self._smoothed_speed
-
-        # 非法或超限输入直接拒绝，不进入 EMA，也不修改任何滤波内部状态
-        if (
-            not math.isfinite(measured)
-            or measured <= 0.0
-            or measured < self.bullet_speed_min
-            or measured > self.bullet_speed_max
-        ):
-            return self._smoothed_speed
-
-        current = self._smoothed_speed
-        delta = measured - current
-        if abs(delta) > _SPEED_JUMP_THRESHOLD_MPS:
-            same_direction = (
-                self._pending_count > 0
-                and self._pending_measured_mps is not None
-                and delta * (self._pending_measured_mps - current) > 0.0
-            )
-            if same_direction:
-                self._pending_count += 1
-            else:
-                self._pending_count = 1
-            self._pending_measured_mps = measured
-
-            if self._pending_count < _SPEED_GLITCH_CONFIRM_COUNT:
+        with self._speed_lock:
+            try:
+                measured = float(measured_mps)
+            except (TypeError, ValueError):
                 return self._smoothed_speed
 
-            # 连续同向确认完成，允许本次测量值进入 EMA
-            self._pending_count = 0
-            self._pending_measured_mps = None
-        else:
-            self._pending_count = 0
-            self._pending_measured_mps = None
+            # 非法或超限输入直接拒绝，不进入 EMA，也不修改任何滤波内部状态
+            if (
+                not math.isfinite(measured)
+                or measured <= 0.0
+                or measured < self.bullet_speed_min
+                or measured > self.bullet_speed_max
+            ):
+                return self._smoothed_speed
 
-        updated = (1.0 - alpha) * current + alpha * measured
-        self._smoothed_speed = min(
-            max(updated, self.bullet_speed_min),
-            self.bullet_speed_max,
-        )
-        return self._smoothed_speed
+            current = self._smoothed_speed
+            delta = measured - current
+            if abs(delta) > _SPEED_JUMP_THRESHOLD_MPS:
+                same_direction = (
+                    self._pending_count > 0
+                    and self._pending_measured_mps is not None
+                    and delta * (self._pending_measured_mps - current) > 0.0
+                )
+                if same_direction:
+                    self._pending_count += 1
+                else:
+                    self._pending_count = 1
+                self._pending_measured_mps = measured
+
+                if self._pending_count < _SPEED_GLITCH_CONFIRM_COUNT:
+                    return self._smoothed_speed
+
+                # 连续同向确认完成，允许本次测量值进入 EMA
+                self._pending_count = 0
+                self._pending_measured_mps = None
+            else:
+                self._pending_count = 0
+                self._pending_measured_mps = None
+
+            updated = (1.0 - alpha) * current + alpha * measured
+            self._smoothed_speed = min(
+                max(updated, self.bullet_speed_min),
+                self.bullet_speed_max,
+            )
+            return self._smoothed_speed
 
     @property
     def bullet_speed_mps(self) -> float:
