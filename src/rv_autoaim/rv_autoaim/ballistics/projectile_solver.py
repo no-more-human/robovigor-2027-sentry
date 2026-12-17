@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """
 ================================================================================
-模块职责：17mm / 42mm 弹丸弹道仰角与飞行时间解算 (projectile_solver.py)
+模块职责:17mm / 42mm 弹丸弹道仰角与飞行时间解算 (projectile_solver.py)
 【代码要求与目的】
-  已修复旧代码把哨兵弹速误写为 12.0 m/s 的错误（2027 哨兵默认 23.5 m/s，红线 < 25.0 m/s）。
+  已修复旧代码把哨兵弹速误写为 12.0 m/s 的错误(2027 哨兵默认 23.5 m/s,红线 < 25.0 m/s)。
   输入世界系预测目标点，补偿枪口安装外参并迭代重力下坠与一维空气阻力，输出云台目标 (yaw, pitch)。
 【现有问题与队员思考方向】
   实车摩擦轮温度变化和连发射击会引起弹速波动，且枪管机械安装往往存在微小零位偏角；
@@ -17,9 +17,14 @@ from typing import Optional, Sequence
 import numpy as np
 
 
+# 实测弹速突变门控：相对当前估计的跳变超过阈值时，需连续确认同向采样才允许更新
+_SPEED_JUMP_THRESHOLD_MPS = 2.0
+_SPEED_GLITCH_CONFIRM_COUNT = 2
+
+
 @dataclass
 class BallisticSolution:
-    """弹道解算输出结构体（世界 FLU 右手系唯一标准：Yaw 左正，Pitch 抬头正）。"""
+    """弹道解算输出结构体（世界 FLU 右手系唯一标准:Yaw 左正,Pitch 抬头正）。"""
 
     valid: bool
     yaw_target_rad: float
@@ -54,13 +59,59 @@ class ProjectileSolver:
         self.min_effective_normal_mps = float(min_effective_normal_mps)
         self.max_iterations = int(max_iterations)
 
-        self._smoothed_speed = self.bullet_speed_default
+        self._smoothed_speed = min(
+            max(self.bullet_speed_default, self.bullet_speed_min),
+            self.bullet_speed_max,
+        )
+        # 可疑突变确认记忆：最近一次可疑测量值与连续同向计数
+        self._pending_measured_mps: Optional[float] = None
+        self._pending_count: int = 0
 
     def update_measured_speed(self, measured_mps: float, alpha: float = 0.25) -> float:
-        """融合下位机实测弹速（带合理性裁剪与指数移动平均平滑，防异常测速毛刺）。"""
-        if math.isfinite(measured_mps) and self.bullet_speed_min <= measured_mps <= 25.5:
-            clamped = min(float(measured_mps), self.bullet_speed_max)
-            self._smoothed_speed = (1.0 - alpha) * self._smoothed_speed + alpha * clamped
+        """融合下位机实测弹速（合法性校验、可疑突变门控与指数移动平均平滑）。"""
+        try:
+            measured = float(measured_mps)
+        except (TypeError, ValueError):
+            return self._smoothed_speed
+
+        # 非法或超限输入直接拒绝，不进入 EMA，也不修改任何滤波内部状态
+        if (
+            not math.isfinite(measured)
+            or measured <= 0.0
+            or measured < self.bullet_speed_min
+            or measured > self.bullet_speed_max
+        ):
+            return self._smoothed_speed
+
+        current = self._smoothed_speed
+        delta = measured - current
+        if abs(delta) > _SPEED_JUMP_THRESHOLD_MPS:
+            same_direction = (
+                self._pending_count > 0
+                and self._pending_measured_mps is not None
+                and delta * (self._pending_measured_mps - current) > 0.0
+            )
+            if same_direction:
+                self._pending_count += 1
+            else:
+                self._pending_count = 1
+            self._pending_measured_mps = measured
+
+            if self._pending_count < _SPEED_GLITCH_CONFIRM_COUNT:
+                return self._smoothed_speed
+
+            # 连续同向确认完成，允许本次测量值进入 EMA
+            self._pending_count = 0
+            self._pending_measured_mps = None
+        else:
+            self._pending_count = 0
+            self._pending_measured_mps = None
+
+        updated = (1.0 - alpha) * current + alpha * measured
+        self._smoothed_speed = min(
+            max(updated, self.bullet_speed_min),
+            self.bullet_speed_max,
+        )
         return self._smoothed_speed
 
     @property
@@ -71,7 +122,7 @@ class ProjectileSolver:
         self, pitch_rad: float, horiz_dist_m: float, v0_mps: float
     ) -> Optional[tuple[float, float, float, float]]:
         """
-        给定发射仰角 pitch_rad 与水平距离 horiz_dist_m，计算：
+        给定发射仰角 pitch_rad 与水平距离 horiz_dist_m,计算:
         (弹道末端相对出膛点的高度 dz, 飞行时间 t_fly, 末端水平速度 vx_f, 末端垂直速度 vz_f)
         """
         cos_p = math.cos(pitch_rad)
