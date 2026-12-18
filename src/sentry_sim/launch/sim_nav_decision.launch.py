@@ -5,9 +5,8 @@
 启动全链路：
   1. Gazebo 2027 RMUL 3V3 赛场 + 全向轮双雷达仿真哨兵 (sentry_sim)
   2. 双雷达点云融合 + 360° /scan 切片 (sentry_perception)
-  3. RMUL 2027 Keepout 禁区掩码 + Theta* + MPPI(Omni) + twist_mux (sentry_navigation)
-  4. 10Hz py_trees 5 分支全自主行为树 (sentry_decision)
-提示：在另一终端运行 `ros2 run sentry_sim mock_referee_panel.py` 即可交互测试开赛、扣血、虚弱回泉水刷卡！
+  3. RMUL 2027 Keepout 禁区掩码 + A* + MPPI(Omni) + twist_mux (sentry_navigation)
+本入口保留原文件名，仅启动导航仿真，不启动战术决策。
 ================================================================================
 """
 from pathlib import Path
@@ -23,7 +22,6 @@ def generate_launch_description() -> LaunchDescription:
     sim_share = Path(get_package_share_directory("sentry_sim"))
     perc_share = Path(get_package_share_directory("sentry_perception"))
     nav_share = Path(get_package_share_directory("sentry_navigation"))
-    dec_share = Path(get_package_share_directory("sentry_decision"))
 
     return LaunchDescription(
         [
@@ -48,12 +46,6 @@ def generate_launch_description() -> LaunchDescription:
                     "robot_color": LaunchConfiguration("robot_color"),
                 }.items(),
             ),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(dec_share / "launch" / "decision.launch.py")),
-                launch_arguments={
-                    "use_sim_time": "true",
-                    "robot_color": LaunchConfiguration("robot_color"),
-                }.items(),
-            ),
+            # sentry_decision 已清空待重写；完成后恢复此处的 decision.launch.py 引入
         ]
     )

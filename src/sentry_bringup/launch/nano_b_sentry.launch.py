@@ -8,14 +8,15 @@
   3. sentry_sensors      : Mid-360S (360°) + Odin1 Lite (120°前向补盲) 双雷达驱动
   4. sentry_perception   : 大 Yaw 实时点云投影 + CropBox 车身自滤除 + 障碍融合
   5. sentry_localization : Mid-360S Point-LIO 里程计 + 启动区 ICP 重定位 (map->odom)
-  6. sentry_navigation   : RMUL 2027 地图 + Keepout 三大禁区 + Theta* + MPPI(Omni) + twist_mux
-  7. sentry_decision     : 10Hz py_trees 5 分支全自主战术行为树
+  6. sentry_navigation   : RMUL 2027 地图 + Keepout 三大禁区 + A* + MPPI(Omni) + twist_mux
+  战术决策待重写，当前不启动。
 ================================================================================
 """
 from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
+from launch_ros.actions import Node
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
@@ -28,7 +29,6 @@ def generate_launch_description() -> LaunchDescription:
     perc_share = Path(get_package_share_directory("sentry_perception"))
     loc_share = Path(get_package_share_directory("sentry_localization"))
     nav_share = Path(get_package_share_directory("sentry_navigation"))
-    dec_share = Path(get_package_share_directory("sentry_decision"))
 
     return LaunchDescription(
         [
@@ -73,12 +73,8 @@ def generate_launch_description() -> LaunchDescription:
                     "robot_color": LaunchConfiguration("robot_color"),
                 }.items(),
             ),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(dec_share / "launch" / "decision.launch.py")),
-                launch_arguments={
-                    "use_sim_time": "false",
-                    "robot_color": LaunchConfiguration("robot_color"),
-                }.items(),
-            ),
+            # Keep ceasefire asserted until a reviewed tactical controller replaces this guard.
+            Node(package="sentry_bringup", executable="navigation_ceasefire",
+                 respawn=True, respawn_delay=0.5, output="screen"),
         ]
     )

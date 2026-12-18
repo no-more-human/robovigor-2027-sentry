@@ -22,7 +22,8 @@ setup(
     license="Apache-2.0",
     entry_points={
         "console_scripts": [
-            "decision_node = sentry_decision.decision_node:main",
+            # 在此处注册自定义决策节点入口，例如：
+            # "decision_node = sentry_decision.decision_node:main",
         ],
     },
 )

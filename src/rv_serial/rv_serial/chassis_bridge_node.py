@@ -57,6 +57,17 @@ class ChassisBridgeNode(Node):
         self.declare_parameter("rx_poll_hz", 500.0)
         self.declare_parameter("publish_odom_tf", False)
         self.declare_parameter("follow_gimbal_default", True)
+        # 命令参考系，唯一事实来源（同时决定"要不要在桥接层转坐标"和"下位机的 follow_gimbal 位"）：
+        #   auto   = 跟随 follow_gimbal_default（保持历史行为）
+        #   base   = 按底盘系解算 —— Nav2 的 base_footprint 就是这个系，**边走边转必须用它**
+        #   gimbal = 按大 Yaw 系解算 —— 自转时命令会随底盘旋转叠加，行进方向变成螺旋
+        # 2026-12-13：自转已改为默认项（spin_gear_default=1），
+        # 所以参考系必须默认 base —— 否则自转时命令随大 Yaw 系旋转，行进方向变成螺旋
+        self.declare_parameter("cmd_frame", "base")
+        # 自转时底盘 yaw 由小陀螺接管，Nav2 的 wz 会和它打架，默认丢弃
+        self.declare_parameter("spin_zero_wz", True)
+        # 自转默认档位：0=关 1=移动陀螺 2=高速变速。行为树可用 /chassis/spin_gear 覆盖。
+        self.declare_parameter("spin_gear_default", 1)
 
         self.serial_port_path = str(self.get_parameter("serial_port").value)
         self.baud_rate = int(self.get_parameter("baud_rate").value)
@@ -65,6 +76,25 @@ class ChassisBridgeNode(Node):
         self.rx_poll_hz = float(self.get_parameter("rx_poll_hz").value)
         self.publish_odom_tf = bool(self.get_parameter("publish_odom_tf").value)
         self.follow_gimbal = 1 if bool(self.get_parameter("follow_gimbal_default").value) else 0
+        cmd_frame = str(self.get_parameter("cmd_frame").value).strip().lower()
+        if cmd_frame == "auto":
+            cmd_frame = "gimbal" if self.follow_gimbal else "base"
+        if cmd_frame not in ("base", "gimbal"):
+            self.get_logger().warn(f"未知 cmd_frame='{cmd_frame}'，回退 base")
+            cmd_frame = "base"
+        self.cmd_frame = cmd_frame
+        # 两者必须一致：只改其中一个就会让"算的系"和"解的系"错配
+        self.follow_gimbal = 1 if cmd_frame == "gimbal" else 0
+        self.spin_zero_wz = bool(self.get_parameter("spin_zero_wz").value)
+        self.spin_gear_default = int(self.get_parameter("spin_gear_default").value) & 0xFF
+        self._gimbal_yaw = 0.0
+        self.get_logger().info(
+            f"命令参考系 cmd_frame={self.cmd_frame}（follow_gimbal={self.follow_gimbal}），"
+            f"spin_zero_wz={self.spin_zero_wz}，自转默认档位={self.spin_gear_default}")
+        if self.spin_gear_default != 0 and self.cmd_frame != "base":
+            self.get_logger().warn(
+                "自转默认开启，但命令参考系不是 base：行进方向会随底盘旋转变成螺旋！"
+                "请把 cmd_frame 设为 base（需要下位机支持 follow_gimbal=0）")
 
         self._lock = threading.Lock()
         self._serial: serial.Serial | None = None
@@ -72,7 +102,8 @@ class ChassisBridgeNode(Node):
         self._shutting_down = False
         self._unpacker = FrameUnpacker()
         self._tx_seq = 0
-        self._spin_gear = 0
+        # 自转默认开启：上电即按 spin_gear_default 转，行为树可随时覆盖
+        self._spin_gear = int(self.get_parameter("spin_gear_default").value) & 0xFF
         self._last_cmd_mono = 0.0
         self._watchdog_stopped = False
         self._last_warn_time = 0.0
@@ -174,7 +205,7 @@ class ChassisBridgeNode(Node):
             payload = ChassisCmdPayload(
                 vx_m_s=vx,
                 vy_m_s=vy,
-                wz_rad_s=wz,
+                wz_rad_s=0.0 if self.spin_zero_wz and spin_gear else wz,
                 spin_gear=spin_gear,
                 follow_gimbal=self.follow_gimbal,
             ).to_bytes()

@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   双雷达 Gazebo 射线传感器扩展：话题名与实车 Nano-B (sentry_sensors) 100% 一致：
-    - Mid-360S   -> /mid360s/points             (360° x [-7°, +52°], frame mid360s_link)
+    - Mid-360S   -> /mid360s/points             (360° x [-45°, +52°], frame mid360s_link)
     - Odin1 Lite -> /manifold/device0/cloud/raw (120° x 90°, frame odin1_lite_link)
+
+  2026-12-11：Mid-360S 垂直视场从 [-7°, +52°] 放宽到 [-45°, +52°]，行数 40 -> 60。
+  雷达安装高度（世界系）0.389 m，在 -7° 下 0.2 m 高的障碍物要退到 1.54 m 外才可见，
+  0.6 m 内就是纯盲区，Gazebo 里加的低箱子因此"看着看着就撞上"。
+  地面回波不用管：地面在 base_link 下是 -0.116 m，已在 2D 转换的 min_height -0.08 之外。
 -->
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro">
   <xacro:macro name="navigation_lidar" params="name topic columns rows h_min h_max v_min v_max near far noise:=0 show:=false">
@@ -48,12 +53,16 @@
     </gazebo>
   </xacro:macro>
 
+  <!-- Odin1 Lite：垂直 90° 本来就能看到地面和低障碍物，只是水平只有 120°。 -->
   <xacro:navigation_lidar name="odin1_lite" topic="/manifold/device0/cloud/raw" columns="240" rows="180"
                           h_min="-60" h_max="60" v_min="-45" v_max="45"
                           near="0.15" far="25.0" noise="0.03" show="false"/>
 
+  <!-- 水平方向一圈均分 500 份，省去与 -180° 重合的 +180° 端点。 -->
   <xacro:property name="mid_columns" value="500"/>
-  <xacro:navigation_lidar name="mid360s" topic="/mid360s/points" columns="${mid_columns}" rows="40"
-                          h_min="-180" h_max="${180 - 360.0 / mid_columns}" v_min="-7" v_max="52"
+  <!-- rows 40 -> 60：97° 的垂直跨度下 40 行是 2.4°/行，0.2 m 的箱子在 2 m 处只有 5°，
+       太粗容易整个漏掉；60 行是 1.6°/行。 -->
+  <xacro:navigation_lidar name="mid360s" topic="/mid360s/points" columns="${mid_columns}" rows="60"
+                          h_min="-180" h_max="${180 - 360.0 / mid_columns}" v_min="-45" v_max="52"
                           near="0.10" far="40.0" show="false"/>
 </robot>

@@ -27,7 +27,7 @@ pointcloud_to_laserscan_slam:
     angle_max: 3.14159
     angle_increment: 0.0087266463  # 0.5° 输出分箱
     scan_time: 0.1            # Mid-360S 仿真 10 Hz
-    range_min: 0.6
+    range_min: 0.35
     range_max: 15.0
     use_inf: true             # 没打到的方向填 inf，建图时保持未知
     inf_epsilon: 1.0

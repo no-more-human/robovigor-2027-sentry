@@ -1,0 +1,25 @@
+# 近场切片：Odin1 Lite 原始点云 -> /scan_near
+#
+# 为什么单独一条：
+#   Mid-360S 在 0.385 m 高、垂直下沿 −7°，0.2 m 高的东西在 1.5 m 内物理上看不见。
+#   Odin1 Lite 垂直 90°（±45°），0.2 m 结构从 0.11 m 处就能看到。
+#   所以近场交给 Odin，远场交给 Mid-360S —— 是"分工"，不是"合并"。
+#
+# 为什么高度带取 0.02~0.30：
+#   0.2 m 台面的竖直面从 0 到 0.2 m；0.27 m 矮墙到 0.27 m。
+#   下限 0.02 m 保留贴地点（地面在 base_footprint 是 0，留 2 cm 容差给车身俯仰）。
+#   上限 0.30 m 避开与 /scan 高度带（0.08~0.65）重叠过多，减少同一物体被标两次。
+pointcloud_to_laserscan_near:
+  ros__parameters:
+    target_frame: base_footprint
+    transform_tolerance: 0.05
+    min_height: 0.02
+    max_height: 0.30
+    angle_min: -3.14159265       # 云台旋转后，点可落在车体系任意方向
+    angle_max: 3.14159265
+    angle_increment: 0.0174533   # 1.0°：近场 3 m 内 5.2 cm/格，点够密
+    scan_time: 0.1
+    range_min: 0.10              # 车半径 0.315，10 cm 起才不丢近处
+    range_max: 3.0
+    use_inf: false               # Odin 会打到地面，空的射线不代表空旷
+    inf_epsilon: 1.0

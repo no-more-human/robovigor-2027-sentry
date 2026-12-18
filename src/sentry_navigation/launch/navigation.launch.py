@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-模块职责：启动导航栈 —— 栅格地图 + Keepout 掩码 + Theta* 规划 + MPPI(Omni) 控制 + twist_mux
+模块职责：启动导航栈 —— 栅格地图 + Keepout 掩码 + A* 全局规划 + MPPI(Omni) 局部控制 + twist_mux
 运行平台：Nano-B / PC Sim (use_sim_time:=true)
 订阅：/scan、/perception/obstacle_cloud、TF(map->odom->base_footprint)
 发布：/cmd_vel_nav (Nav2) -> twist_mux -> /cmd_vel；/keepout_filter_mask、/costmap_filter_info、/map
-Action：/navigate_to_pose（由 sentry_decision 调用）
+Action：/navigate_to_pose（可由 send_goal 调用）
 参数：robot_color:=red|blue 选择对应红/蓝方 Keepout 掩码（封锁对方补给区）。
 """
 from pathlib import Path
@@ -37,12 +37,19 @@ def _nodes(context):
              name='costmap_filter_info_server', output='screen', parameters=[params, common]),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager', name='lifecycle_manager_maps',
              output='screen', parameters=[common, {'autostart': True, 'node_names': lifecycle_nodes_a}]),
+        # 控制器发的原始指令走 _raw，过了限速节点才落到 twist_mux 听的 /cmd_vel_nav
         Node(package='nav2_controller', executable='controller_server', output='screen',
-             parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav')]),
+             parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav_raw')]),
+        # 拐角速度剖面：直道跑满 / 拐角收油。纯指令缩放，不改 MPPI 任何参数。
+        # 链路: controller_server -> cmd_vel_nav_raw -> 本节点 -> cmd_vel_nav -> twist_mux
+        Node(package='sentry_navigation', executable='corner_speed_limiter',
+             name='corner_speed_limiter', output='screen',
+             parameters=[str(share / 'config/corner_speed_limiter.yaml'), common]),
         Node(package='nav2_planner', executable='planner_server', name='planner_server', output='screen',
              parameters=[params, common]),
+        # 恢复动作（backup/spin）也走 _raw：贴着障碍倒车同样该受"近场限速"保护
         Node(package='nav2_behaviors', executable='behavior_server', name='behavior_server', output='screen',
-             parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav')]),
+             parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav_raw')]),
         Node(package='nav2_bt_navigator', executable='bt_navigator', name='bt_navigator', output='screen',
              parameters=[params, common]),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager', name='lifecycle_manager_nav',
@@ -50,6 +57,11 @@ def _nodes(context):
         Node(package='twist_mux', executable='twist_mux', output='screen',
              parameters=[str(share / 'config/twist_mux.yaml'), common],
              remappings=[('cmd_vel_out', '/cmd_vel')]),
+        # 行走自转：决策树给"意图"(/chassis/spin_gear_cmd)，这里按"在不在动"决定实际档位。
+        # 在走 → 转；停稳/到点 → 0。前提：底盘桥 cmd_frame=base，否则自转会让行进方向打转。
+        Node(package='sentry_navigation', executable='travel_spin',
+             name='travel_spin', output='screen',
+             parameters=[str(share / 'config/travel_spin.yaml'), common]),
     ]
 
 
