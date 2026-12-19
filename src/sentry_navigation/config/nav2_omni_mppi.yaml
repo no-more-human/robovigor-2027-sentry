@@ -1,6 +1,6 @@
 # ==============================================================================
 # nav2_omni_mppi.yaml —— 2027 RMUL 3V3 哨兵 Nav2 配置（Nano-B）
-# 全局规划：Theta* (nav2_theta_star_planner/ThetaStarPlanner) —— 任意角度直线路径，适合 12x8m 开阔平地
+# 全局规划：A* (nav2_navfn_planner/NavfnPlanner + use_astar) —— 离墙偏好由全局 inflation 软带给定
 # 局部控制：MPPI (nav2_mppi_controller::MPPIController, motion_model: Omni) —— 全向横移 + 动态避障
 #           不主动冲撞敌车（规则 R42），Obstacle/Cost critic 权重取高。
 # 全向轮确定只走平地：Keepout Filter 封死 ①敌方补给禁区(+0.2m) ②250mm 矮隧道 ③200mm 高地斜坡口
@@ -61,15 +61,20 @@ controller_server:
       yaw_goal_tolerance: 3.14        # 哨兵到点后允许任意朝向（大Yaw/小陀螺独立于车头）
     FollowPath:
       plugin: "nav2_mppi_controller::MPPIController"
-      time_steps: 56
+      # 32×0.05 = 1.6s；2.2 m/s 时视野 3.5m < 局部窗口半径 4m。
+      # 原来 56×0.05=2.8s → 6.2m 冲出窗口，窗口外会被 CostCritic 判成碰撞，等效限速 0.9 m/s。
+      time_steps: 32
       model_dt: 0.05
       batch_size: 2000
       vx_std: 0.2
       vy_std: 0.2
       wz_std: 0.4
-      vx_max: 2.2                     # 100W 功率下平地巡航上限，实车按缓冲能量再调
-      vx_min: -2.2
-      vy_max: 2.2
+      # 2.6 是直道上限；拐角/近场由 corner_speed_limiter 逐帧缩放指令实现减速。
+      # 提速时三处必须一起改：vx_max/vy_max、corner_speed_limiter.v_top、局部窗口。
+      # 约束：time_steps×model_dt × vx_max ≤ 局部窗口半径（1.6 s × 2.6 = 4.16 m ≤ 5 m）。
+      vx_max: 2.6
+      vx_min: -2.6
+      vy_max: 2.6
       wz_max: 3.0
       iteration_count: 1
       prune_distance: 1.7
@@ -108,7 +113,7 @@ controller_server:
       CostCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 6.0              # 加大障碍代价权重 -> 主动让行敌车，满足 R42 严禁冲撞
+        cost_weight: 20.0             # 内部会 /254 归一化；原来 6.0 的等效权重只有 0.024，压不过路径项
         critical_cost: 300.0
         consider_footprint: true
         collision_cost: 1000000.0
@@ -117,7 +122,7 @@ controller_server:
       PathAlignCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 12.0
+        cost_weight: 3.0
         max_path_occupancy_ratio: 0.05
         trajectory_point_step: 4
         threshold_to_consider: 0.5
@@ -126,7 +131,7 @@ controller_server:
       PathFollowCritic:
         enabled: true
         cost_power: 1
-        cost_weight: 5.0
+        cost_weight: 2.0
         offset_from_furthest: 5
         threshold_to_consider: 1.4
       PathAngleCritic:
@@ -141,16 +146,34 @@ controller_server:
 local_costmap:
   local_costmap:
     ros__parameters:
-      update_frequency: 10.0
-      publish_frequency: 5.0
+      # 2026-12-13 拐角突发障碍：
+      #   · 10 → 20 Hz：标记延迟减半（2.2 m/s 时每帧位移 0.22 m → 0.11 m）
+      #   · 5 → 8 m 窗口：MPPI 视野 2.8 s × 2.2 m/s = 6.16 m，原半径 2.5 m 装不下；
+      #     窗口外的轨迹点按 NO_INFORMATION 判成碰撞，等于凭空给车限速
+      update_frequency: 20.0
+      publish_frequency: 10.0
       global_frame: odom
       robot_base_frame: base_footprint
       rolling_window: true
-      width: 5
-      height: 5
+      # 2.6 m/s × 1.6 s = 4.16 m 视野，窗口半径必须 ≥ 5 m
+      # （窗口外会被 CostCritic 判成碰撞，等效凭空限速）
+      width: 10
+      height: 10
       resolution: 0.05
-      robot_radius: 0.32              # 小陀螺最大外接圆半径 0.315m（assets/robot_cad/extrinsics_sheet.yaml）
-      plugins: ["obstacle_layer", "inflation_layer"]
+      # 未知区当"有代价"：激光扫过的会被清成空闲，没扫过的地方（拐角背后）不许冲
+      track_unknown_space: true
+      footprint_padding: 0.01
+      robot_radius: 0.34              # 小陀螺最大外接圆半径 0.315m（assets/robot_cad/extrinsics_sheet.yaml）
+      # 局部图也必须能看到"永远不去的地方"（0.2m 高地 / 0.25m 矮隧道 / 敌方补给区），
+      # 否则全局路径绕开了，MPPI 在拐角仍会往禁区里切。
+      plugins: ["static_layer", "obstacle_layer", "keepout_filter", "inflation_layer"]
+      static_layer:
+        plugin: "nav2_costmap_2d::StaticLayer"
+        map_subscribe_transient_local: true
+      keepout_filter:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: true
+        filter_info_topic: "/costmap_filter_info"
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: true
@@ -160,9 +183,10 @@ local_costmap:
           max_obstacle_height: 0.65
           clearing: true
           marking: true
+          observation_persistence: 0.0   # 不保留历史标记；局部图靠滚动窗口自然淘汰
           data_type: "LaserScan"
-          raytrace_max_range: 8.0
-          obstacle_max_range: 6.0
+          raytrace_max_range: 9.0        # 略大于窗口半径 4m
+          obstacle_max_range: 7.0
         fused_cloud:
           topic: /perception/obstacle_cloud
           max_obstacle_height: 0.65
@@ -172,6 +196,8 @@ local_costmap:
           obstacle_max_range: 6.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
+        # 局部比全局(1.05)小：全局负责"走外弧"，局部负责"别蹭"，同时保留窄处通过能力
+        # 局部比全局再小一档：窄处不被「看不见的墙」堵死
         cost_scaling_factor: 3.0
         inflation_radius: 0.55
       always_send_full_costmap: true
@@ -183,9 +209,14 @@ global_costmap:
       publish_frequency: 1.0
       global_frame: map
       robot_base_frame: base_footprint
-      robot_radius: 0.32
+      # NavFn 把 253（inscribed）当障碍，所以规划硬边界 = robot_radius + padding。
+      # 物理外接圆 0.315（assets/robot_cad/extrinsics_sheet.yaml），取 0.36 + 0.02 = 0.38，
+      # 留 6.5 cm 给定位误差 / 跟踪误差 / 0.05 m 栅格的 ±2.5 cm 离散误差。
+      footprint_padding: 0.01
+      robot_radius: 0.34
       resolution: 0.05
-      track_unknown_space: false
+      # 未知区当障碍：RFID 补给区刷卡点、台面边缘这些没建过图的地方不许 A* 抄近路
+      track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "keepout_filter", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
@@ -199,17 +230,27 @@ global_costmap:
           max_obstacle_height: 0.65
           clearing: true
           marking: true
+          # 换障碍物后旧格子清不掉的原因就在这两个范围：
+          # 只有 raytrace_max_range 内的射线才会清除格子，而全局图覆盖整个 12x8 场地。
+          # 8.0 时机器人离旧障碍 8 m 以外就永远清不到 → 图上的"幽灵"。
+          raytrace_max_range: 12.0
+          obstacle_max_range: 8.0
+          observation_persistence: 0.0
           data_type: "LaserScan"
-          raytrace_max_range: 8.0
-          obstacle_max_range: 6.0
       keepout_filter:                 # 敌方补给禁区 / 250mm 矮隧道 / 200mm 斜坡口
         plugin: "nav2_costmap_2d::KeepoutFilter"
         enabled: true
         filter_info_topic: "/costmap_filter_info"
+      # A* 的"离墙偏好"全部由这一层给（NavFn 没有可调代价权重）：
+      #   cost = 253 · exp(-k · (d - inscribed))，k=2.6、外缘 1.05 m
+      #   d=0.5 m 时 ≈184（NavFn 折算 197，约基础代价 4 倍）→ 路径会主动走 0.7 m 以外
+      # 0.05 栅格下 21 格软带；场地最窄通道 ≈2.8 m，2×1.05 m 仍通得过
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
+        # 威胁范围收到 0.60 m（原来 1.05）：软带 0.25 m，梯度更陡，
+        # A* 会贴到 0.6 m 左右；再小就回到「贴墙擦角」的老问题。
         cost_scaling_factor: 3.0
-        inflation_radius: 0.55
+        inflation_radius: 0.60
       always_send_full_costmap: true
 
 map_server:
@@ -232,20 +273,31 @@ costmap_filter_info_server:
 planner_server:
   ros__parameters:
     expected_planner_frequency: 5.0
+    # 全局规划：NavFn + use_astar = 标准 A*
+    #   · NavFn 的 A* 与 Dijkstra 共用同一套势场代码，最优解完全相同，
+    #     区别只在搜索顺序（A* 用"到起点欧氏距离 × COST_NEUTRAL"当启发式）；
+    #   · NavFn 是 4 邻域传播，但路径由 calcPath() 沿势场梯度以 0.5 格插值出来，
+    #     所以看起来是斜线而非曼哈顿阶梯；
+    #   · NavFn 把 costmap 代价 253（inscribed 膨胀）直接当障碍（v < 253 才可通行），
+    #     所以"规划硬边界 = robot_radius + footprint_padding"。
+    #   · 没有 w_traversal_cost 这类可调权重（代价映射写死 50 + 0.8v），
+    #     想调"离墙多远"只能改 inflation 的软带形状。
+    # planner_id 仍叫 GridBased，行为树 / ComputePathToPose 都不用改。
     planner_plugins: ["GridBased"]
     GridBased:
-      plugin: "nav2_theta_star_planner/ThetaStarPlanner"   # Theta* 全局规划
-      how_many_corners: 8
-      w_euc_cost: 1.0
-      w_traversal_cost: 2.0
-      w_heuristic_cost: 1.0
+      plugin: "nav2_navfn_planner/NavfnPlanner"
+      use_astar: true
+      tolerance: 0.5              # 目标贴近障碍时的容差，0 容易直接规划失败
+      allow_unknown: false        # 未知区不许穿（配合全局 track_unknown_space: true）
 
 behavior_server:
   ros__parameters:
     costmap_topic: local_costmap/costmap_raw
     footprint_topic: local_costmap/published_footprint
     cycle_frequency: 10.0
-    behavior_plugins: ["wait", "backup"]
+    behavior_plugins: ["spin", "backup", "wait"]
+    spin:
+      plugin: "nav2_behaviors/Spin"
     wait:
       plugin: "nav2_behaviors/Wait"
     backup:

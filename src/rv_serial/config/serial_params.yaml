@@ -21,3 +21,9 @@ chassis_bridge_node:
     rx_poll_hz: 500.0               # 读取底盘里程计、大 Yaw 实时编码器与 2027 裁判状态
     publish_odom_tf: false          # 真机默认由 Point-LIO 发布 odom->base_footprint，此处只发 /chassis/odom 与 /joint_states
     follow_gimbal_default: true
+    # 自转默认开启（0=关 1=移动陀螺 2=高速变速）；行为树可用 /chassis/spin_gear 覆盖
+    spin_gear_default: 1
+    # 自转默认开启时，命令必须按底盘系解算，否则行进方向会随底盘旋转叠加成螺旋
+    cmd_frame: base
+    # 自转时底盘 yaw 由小陀螺接管，丢弃 Nav2 的 wz
+    spin_zero_wz: true

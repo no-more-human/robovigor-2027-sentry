@@ -1,0 +1,28 @@
+# ==============================================================================
+# travel_spin.yaml —— 行走自转策略层
+#
+# 决策树只表达"要不要开小陀螺"（0/1/2），不知道车在动还是停。
+# 这个节点夹在中间：在走就转，停稳就停。
+#
+#   决策树 → /chassis/spin_gear_cmd → travel_spin → /chassis/spin_gear → 底盘
+#
+# ⚠️ 自转行走的前提：底盘桥必须是 cmd_frame=base（下位机按底盘系解算四轮）。
+#    否则 Nav2 在 base_footprint 算的速度会被大 Yaw 再转一次 → 走螺旋。
+#    检查：ros2 param get /chassis_bridge_node cmd_frame
+#
+# 调参：
+#   · 转弯时不想断转 → move_speed_thresh 调小（0.08）
+#   · 到点后想更快停 → stop_hold_sec 调小（0.5）
+#   · 起步就转、别等   → move_confirm_sec 调小（0.1）
+# ==============================================================================
+travel_spin:
+  ros__parameters:
+    enabled: true
+    request_topic: "/chassis/spin_gear_cmd"
+    output_topic: "/chassis/spin_gear"
+    cmd_topic: "/cmd_vel"
+    move_speed_thresh: 0.12     # m/s，超过它算"在走"
+    move_confirm_sec: 0.30      # 连续走这么久才开始转（防抖）
+    stop_hold_sec: 0.80         # 连续停这么久才停转（到点驻守）
+    default_request: 1           # 未收到决策树意图时的初始档位（对齐 bridge 的 spin_gear_default）
+    publish_hz: 20.0

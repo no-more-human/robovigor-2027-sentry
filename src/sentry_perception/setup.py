@@ -21,6 +21,7 @@ setup(
     description='Dual lidar TF projection, body crop and obstacle fusion',
     license='Apache-2.0',
     entry_points={'console_scripts': [
+        'sim_dual_scan = sentry_perception.sim_dual_scan:main',
         'cloud_fusion_node = sentry_perception.cloud_fusion_node:main',
     ]},
 )
