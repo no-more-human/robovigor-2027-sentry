@@ -785,10 +785,25 @@ class AutoaimNode(Node):
             step=int(msg.step),
         )
         if frame is None:
-            self.get_logger().warn(
-                f"忽略不支持或尺寸异常的图像消息: encoding={msg.encoding!r}, "
+            # 解码失败视为本帧无有效视觉观测：推进跟踪器缺测计时、清零连续开火计数，
+            # 并主动发布安全停机指令，防止 Nano-B / 串口桥沿用历史锁定状态。
+            if self._tracker_type == "kalman_cv":
+                self.kf_cv.update(None, dt)
+            else:
+                self.ekf.update(
+                    None,
+                    None,
+                    dt,
+                    target_id=(int(self.ekf.target_id) if self.ekf.initialized else 3),
+                )
+            self.aim_solver.reset_fire_readiness()
+            _, _, hold_yaw, hold_pitch, _, _, gimbal_att_ok = self._read_gimbal_snapshot()
+            self._publish_safe_stop(
+                t0,
+                hold_yaw if gimbal_att_ok else 0.0,
+                hold_pitch if gimbal_att_ok else 0.0,
+                f"invalid image message: encoding={msg.encoding!r}, "
                 f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
-                throttle_duration_sec=2.0,
             )
             return
         enemy_color_id = 2 if self._self_color_id == 1 else 1

@@ -4,7 +4,10 @@
 模块职责：大恒工业相机 / USB 相机棋盘格标定采图工具 (capture_chessboard.py)
 运行平台：PC 开发端或有线直连调试时的 Nano-A
 用法说明：
-  python3 tools/camera_calibration/capture_chessboard.py --out data/logs/calib_imgs --cols 9 --rows 6
+  # 哨兵（相机倒装 180°，必须加 --rotate-180 与运行配置保持一致）：
+  python3 tools/camera_calibration/capture_chessboard.py --out data/logs/calib_imgs --cols 9 --rows 6 --rotate-180
+  # 普通正装相机（不旋转，默认或显式 --no-rotate-180）：
+  python3 tools/camera_calibration/capture_chessboard.py --out data/logs/calib_imgs --cols 9 --rows 6 --no-rotate-180
   按键：[Space / s] 保存当前检测到角点的清晰原图，[q / ESC] 退出采图
 """
 import argparse
