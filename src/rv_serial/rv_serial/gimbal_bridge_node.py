@@ -60,7 +60,8 @@ class GimbalBridgeNode(Node):
         self.rx_poll_hz: float = float(self.get_parameter("rx_poll_hz").value)
         self.legacy_9byte_tx: bool = bool(self.get_parameter("legacy_9byte_tx").value)
 
-        self._lock = threading.Lock()
+        # 拆分为独立发送/连接锁，避免阻塞读串口期间阻塞 _send_cmd_packet 写串口
+        self._tx_lock = threading.Lock()
         self._serial: serial.Serial | None = None
         self._serial_ready = False
         self._shutting_down = False
@@ -90,12 +91,13 @@ class GimbalBridgeNode(Node):
         self._reconnect_timer = self.create_timer(
             self.reconnect_interval_sec, self._on_reconnect_timer, callback_group=self._cb_group
         )
-        self._rx_timer = self.create_timer(
-            1.0 / max(self.rx_poll_hz, 50.0), self._on_rx_poll, callback_group=self._cb_group
-        )
         self._watchdog_timer = self.create_timer(
             0.010, self._on_watchdog_timer, callback_group=self._cb_group
         )
+        self._rx_thread = threading.Thread(
+            target=self._rx_loop, name="gimbal_serial_rx", daemon=True
+        )
+        self._rx_thread.start()
         self.get_logger().info(
             f"GimbalBridgeNode started: port={self.serial_port_path}, baud={self.baud_rate}, "
             f"legacy_9byte_tx={self.legacy_9byte_tx}"
@@ -104,7 +106,7 @@ class GimbalBridgeNode(Node):
     def _connect_serial(self) -> bool:
         if self._shutting_down:
             return False
-        with self._lock:
+        with self._tx_lock:
             if self._serial is not None and self._serial.is_open:
                 self._serial_ready = True
                 return True
@@ -112,14 +114,14 @@ class GimbalBridgeNode(Node):
                 ser = serial.Serial(
                     port=self.serial_port_path,
                     baudrate=self.baud_rate,
-                    timeout=0.0,
+                    timeout=0.02,
                     write_timeout=0.005,
                 )
                 if os.path.exists("/bin/setserial"):
                     os.system(f"/bin/setserial {self.serial_port_path} low_latency >/dev/null 2>&1")
+                self._unpacker.reset()
                 self._serial = ser
                 self._serial_ready = True
-                self._unpacker.reset()
                 self.get_logger().info(f"Connected to gimbal serial: {self.serial_port_path}")
                 return True
             except Exception as exc:
@@ -131,8 +133,10 @@ class GimbalBridgeNode(Node):
                     self._last_warn_time = now
                 return False
 
-    def _close_serial(self) -> None:
-        with self._lock:
+    def _close_serial(self, expected: serial.Serial | None = None) -> None:
+        with self._tx_lock:
+            if expected is not None and self._serial is not expected:
+                return
             ser = self._serial
             self._serial = None
             self._serial_ready = False
@@ -146,40 +150,37 @@ class GimbalBridgeNode(Node):
         if not self._serial_ready and not self._shutting_down:
             self._connect_serial()
 
-    def _on_rx_poll(self) -> None:
-        if not self._serial_ready or self._shutting_down:
-            return
-        chunk = b""
-        with self._lock:
-            if self._serial is None:
-                return
+    def _rx_loop(self) -> None:
+        while not self._shutting_down:
+            ser = self._serial
+            if not self._serial_ready or ser is None:
+                time.sleep(0.05)
+                continue
             try:
-                waiting = self._serial.in_waiting
-                if waiting > 0:
-                    chunk = self._serial.read(min(waiting, 1024))
-            except (SerialException, OSError) as exc:
-                self.get_logger().error(f"Gimbal RX error, reconnecting: {exc}")
-                ser = self._serial
-                self._serial = None
-                self._serial_ready = False
-                if ser is not None:
-                    try:
-                        ser.close()
-                    except Exception:
-                        pass
-                return
-
-        if not chunk:
-            return
-
-        for frame in self._unpacker.feed(chunk):
-            if frame.cmd_id == CMD_ID_GIMBAL_STATE:
-                try:
-                    payload = GimbalStatePayload.from_bytes(frame.payload)
-                except ValueError as exc:
-                    self.get_logger().warn(f"Invalid 0x0101 length: {exc}")
+                # 阻塞等待至少 1 字节，有数据时顺带读出缓冲区剩余字节（不持 _tx_lock）
+                first = ser.read(1)
+                if not first:
                     continue
-                self._publish_gimbal_state(payload)
+                waiting = ser.in_waiting
+                chunk = first + (ser.read(min(waiting, 1024)) if waiting > 0 else b"")
+            except (SerialException, OSError, TypeError) as exc:
+                if self._shutting_down:
+                    break
+                self.get_logger().error(f"Gimbal RX error, reconnecting: {exc}")
+                self._close_serial(expected=ser)
+                continue
+
+            if self._shutting_down:
+                break
+
+            for frame in self._unpacker.feed(chunk):
+                if frame.cmd_id == CMD_ID_GIMBAL_STATE:
+                    try:
+                        payload = GimbalStatePayload.from_bytes(frame.payload)
+                    except ValueError as exc:
+                        self.get_logger().warn(f"Invalid 0x0101 length: {exc}")
+                        continue
+                    self._publish_gimbal_state(payload)
 
     def _publish_gimbal_state(self, p: GimbalStatePayload) -> None:
         msg = GimbalState()
@@ -244,8 +245,8 @@ class GimbalBridgeNode(Node):
     ) -> None:
         if not self._serial_ready:
             return
-        with self._lock:
-            if self._serial is None:
+        with self._tx_lock:
+            if not self._serial_ready or self._serial is None:
                 return
             seq = self._tx_seq
             self._tx_seq = (self._tx_seq + 1) & 0xFF
@@ -278,13 +279,15 @@ class GimbalBridgeNode(Node):
     def destroy_node(self) -> bool:
         self._shutting_down = True
         self._close_serial()
+        if self._rx_thread.is_alive():
+            self._rx_thread.join(timeout=0.5)
         return super().destroy_node()
 
 
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = GimbalBridgeNode()
-    executor = MultiThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
     try:
         executor.spin()
