@@ -19,18 +19,18 @@ import cv2
 import numpy as np
 
 
-def convert_rgb_to_bgr(rgb_np: np.ndarray, rotate_180: bool = False) -> np.ndarray:
-    """将大恒 SDK 输出的 RGB uint8 图像统一转为 OpenCV 标准 BGR，并按需软件旋转 180°。
+def postprocess_galaxy_frame(frame_np: np.ndarray, rotate_180: bool = False) -> np.ndarray:
+    """对大恒 SDK 转换后的图像帧做后处理（按需软件旋转 180°）。
 
     说明：
-      1. 统一在驱动出口转为 BGR，保证下游 OpenCV / lightbar_refiner / web_monitor 约定一致；
+      1. 实车大恒 gxipy SDK 的 raw.convert("RGB").get_numpy_array() 产出通道顺序已与
+         OpenCV BGR 对齐（与 2026 旧仓一致）；若再调用 COLOR_RGB2BGR 会导致红蓝对调；
       2. 采用软件 cv2.rotate(ROTATE_180) 而非硬件 ReverseX/ReverseY，避免部分机型硬件翻转
-         改变 Bayer 阵列顺序导致隐蔽红蓝反色。
+         改变 Bayer 阵列顺序导致色偏。
     """
-    bgr_frame = cv2.cvtColor(rgb_np, cv2.COLOR_RGB2BGR)
     if rotate_180:
-        bgr_frame = cv2.rotate(bgr_frame, cv2.ROTATE_180)
-    return bgr_frame
+        return cv2.rotate(frame_np, cv2.ROTATE_180)
+    return frame_np
 
 
 class GalaxyCameraDriver:
@@ -163,7 +163,7 @@ class GalaxyCameraDriver:
             if rgb_np is None:
                 continue
 
-            bgr_frame = convert_rgb_to_bgr(rgb_np, rotate_180=self.rotate_180)
+            bgr_frame = postprocess_galaxy_frame(rgb_np, rotate_180=self.rotate_180)
 
             with self._lock:
                 self._latest_frame = bgr_frame
