@@ -148,13 +148,17 @@ docker logs -f rv_nano_b_nav
 > `ros2 launch sentry_bringup nano_b_sentry.launch.py enable_mid360:=false enable_odin:=false use_point_lio:=false`
 
 ### 6.2 关键验收检查（Nano-A）
+- **默认同进程直采模式（`direct_capture:=true`）**：不启动独立 `camera_node`，无 `/camera/image_raw` 话题。确认自瞄节点日志输出 `capture=direct_galaxy`，并检查云台串口状态话题：
 ```bash
+# 查看自瞄节点日志确认已进入直采模式
+docker logs rv_nano_a_vision | grep "capture=direct_galaxy"
+
 # 进入容器检查话题与帧率
 docker exec -it rv_nano_a_vision bash
 ros2 topic list
-ros2 topic hz /camera/image_raw
 ros2 topic hz /gimbal/state
 ```
+- **如需按相机话题验收**：显式传入 `direct_capture:=false` 启动 `nano_a_vision.launch.py`（拉起独立 `camera_node`），再执行 `ros2 topic hz /camera/image_raw`。
 - **有线网页调试画面**：将 `sentry_autoaim.yaml` 中 `web_monitor.enable` 临时设为 `true`（正式比赛改回 `false`），在电脑浏览器访问 `http://192.168.55.1:5000`（或 `http://192.168.10.1:5000`）。
 
 ---
