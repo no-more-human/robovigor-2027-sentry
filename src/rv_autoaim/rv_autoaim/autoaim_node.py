@@ -43,6 +43,7 @@ from sensor_msgs.msg import Image
 from rv_autoaim.ballistics.projectile_solver import ProjectileSolver
 from rv_autoaim.detectors.base_detector import ArmorDetection
 from rv_autoaim.detectors.yolo_detector import YoloArmorDetector
+from rv_autoaim.image_encoding import decode_image_to_bgr
 from rv_autoaim.monitor.web_monitor import WebDebugMonitor
 from rv_autoaim.pnp.pose_solver import ArmorPose3D, ArmorPoseSolver, slerp_quat, wrap_pi
 from rv_autoaim.solver.aim_and_fire_solver import TraditionalAimSolver, VisionCtrlDirective
@@ -776,7 +777,20 @@ class AutoaimNode(Node):
             self._publish_safe_stop(t0, 0.0, 0.0, "no valid IMU attitude at frame start")
             return
 
-        frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
+        frame = decode_image_to_bgr(
+            msg.data,
+            height=int(msg.height),
+            width=int(msg.width),
+            encoding=str(msg.encoding),
+            step=int(msg.step),
+        )
+        if frame is None:
+            self.get_logger().warn(
+                f"忽略不支持或尺寸异常的图像消息: encoding={msg.encoding!r}, "
+                f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
+                throttle_duration_sec=2.0,
+            )
+            return
         enemy_color_id = 2 if self._self_color_id == 1 else 1
 
         detections = self.detector.detect(frame, enemy_color_id=enemy_color_id)

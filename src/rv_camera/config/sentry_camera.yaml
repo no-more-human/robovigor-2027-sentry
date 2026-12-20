@@ -16,7 +16,7 @@ camera_node:
     wb_red: 1.52
     wb_green: 1.00
     wb_blue: 1.38
-    rotate_180: false
+    rotate_180: true                   # 哨兵实车因走线干涉固定倒装 180°，软件旋转恢复标准正装光学系
 
     frame_id: "front_camera_optical_frame"
     camera_matrix:

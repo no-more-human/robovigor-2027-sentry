@@ -25,6 +25,12 @@ def main() -> int:
     parser.add_argument("--rows", type=int, default=6, help="Inner corners vertically")
     parser.add_argument("--exposure-us", type=float, default=6000.0, help="Higher exposure for paper board")
     parser.add_argument("--webcam", type=int, default=-1, help="Use /dev/videoN if >= 0 instead of Galaxy")
+    parser.add_argument(
+        "--rotate-180",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Rotate captured image 180 deg (enable for upside-down mounted sentry camera)",
+    )
     args = parser.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
@@ -36,7 +42,11 @@ def main() -> int:
     if args.webcam >= 0:
         cap = cv2.VideoCapture(args.webcam)
     else:
-        galaxy = GalaxyCameraDriver(exposure_us=args.exposure_us, fps=30.0)
+        galaxy = GalaxyCameraDriver(
+            exposure_us=args.exposure_us,
+            fps=30.0,
+            rotate_180=bool(args.rotate_180),
+        )
         galaxy.start()
 
     print(f"[CalibCapture] Saving {pattern} chessboard frames to {args.out}. Press 's' to save, 'q' to quit.")
@@ -46,6 +56,8 @@ def main() -> int:
                 ok, frame = cap.read()
                 if not ok:
                     continue
+                if args.rotate_180:
+                    frame = cv2.rotate(frame, cv2.ROTATE_180)
             else:
                 frame, _ = galaxy.get_frame()
                 if frame is None:
