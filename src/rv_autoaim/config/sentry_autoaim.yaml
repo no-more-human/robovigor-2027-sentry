@@ -21,7 +21,7 @@ autoaim_node:
 
     # 1. 检测器配置
     detector:
-      backend: "auto"                     # "auto" (优先 .engine -> .onnx -> lightbar) | "lightbar_only"
+      backend: "auto"                     # "auto" (优先同目录 .engine / _fp16.engine -> ONNXRuntime) | "tensorrt" | "onnx" | "lightbar_only"
       model_path: "models/armor_detector/best_256n_legacy2026.onnx"
       labels_yaml: "models/armor_detector/labels_2027.yaml"
       conf_threshold: 0.45
@@ -29,13 +29,28 @@ autoaim_node:
       enable_lightbar_refiner: true       # 开启 ROI 灯条四角点亚像素精修与灭灯尸体过滤
       min_lightbar_brightness: 110        # 低于该亮度的灭灯战亡装甲板强制丢弃（省 750 发定额弹丸！）
 
+    # 1.5 同进程大恒相机直采配置（避免 3.93MB/帧 跨进程 DDS 拷贝）
+    camera:
+      direct_capture: false               # 默认 false 兼容离线视频/仿真；实车 nano_a_vision.launch.py 默认覆盖为 true
+      serial_number: ""
+      width: 1280
+      height: 1024
+      fps: 200.0
+      exposure_us: 2500.0                 # 2027 点阵屏主动发光，严禁照搬旧版 10000us 高曝光
+      gain_db: 10.0
+      wb_red: 1.52
+      wb_green: 1.00
+      wb_blue: 1.38
+      rotate_180: true                    # 与 sentry_camera.yaml 及旋转后内参对齐（哨兵实车倒装 180°）
+
     # 2. 相机内参与相机->云台俯仰轴/枪口三维外参 (FLU: +X前, +Y左, +Z上, 单位 m)
     geometry:
       small_armor_width_m: 0.135
       small_armor_height_m: 0.055
       armor_pitch_rad: 0.261799           # 标准装甲板向上仰倾 15° (辅助 IPPE 双解消歧)
-      camera_matrix: [1296.9322, 0.0, 624.2782, 0.0, 1298.5305, 494.1035, 0.0, 0.0, 1.0]
-      dist_coeffs: [-0.20302, 0.097617, -0.000197, -0.000394, 0.123319]
+      # 以下 K/D 已与 sentry_camera.yaml (rotate_180=true, 1280x1024) 同步等效换算
+      camera_matrix: [1296.9322, 0.0, 654.7218, 0.0, 1298.5305, 528.8965, 0.0, 0.0, 1.0]
+      dist_coeffs: [-0.20302, 0.097617, 0.000197, 0.000394, 0.123319]
       # 相机光学原点在 gimbal_pitch_link (FLU) 中的安装坐标 [x_fwd, y_left, z_up]
       cam_in_gimbal_flu_m: [0.095, 0.000, -0.055]
       # 枪口出膛点在 gimbal_pitch_link (FLU) 中的坐标 [x_fwd, y_left, z_up]

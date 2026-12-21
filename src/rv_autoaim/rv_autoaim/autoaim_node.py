@@ -43,6 +43,7 @@ from sensor_msgs.msg import Image
 from rv_autoaim.ballistics.projectile_solver import ProjectileSolver
 from rv_autoaim.detectors.base_detector import ArmorDetection
 from rv_autoaim.detectors.yolo_detector import YoloArmorDetector
+from rv_autoaim.image_encoding import decode_image_to_bgr
 from rv_autoaim.monitor.web_monitor import WebDebugMonitor
 from rv_autoaim.pnp.pose_solver import ArmorPose3D, ArmorPoseSolver, slerp_quat, wrap_pi
 from rv_autoaim.solver.aim_and_fire_solver import TraditionalAimSolver, VisionCtrlDirective
@@ -126,6 +127,18 @@ class AutoaimNode(Node):
         self.declare_parameter("detector.nms_threshold", 0.45)
         self.declare_parameter("detector.enable_lightbar_refiner", True)
         self.declare_parameter("detector.min_lightbar_brightness", 110)
+
+        self.declare_parameter("camera.direct_capture", False)
+        self.declare_parameter("camera.serial_number", "")
+        self.declare_parameter("camera.width", 1280)
+        self.declare_parameter("camera.height", 1024)
+        self.declare_parameter("camera.fps", 200.0)
+        self.declare_parameter("camera.exposure_us", 2500.0)
+        self.declare_parameter("camera.gain_db", 10.0)
+        self.declare_parameter("camera.wb_red", 1.52)
+        self.declare_parameter("camera.wb_green", 1.00)
+        self.declare_parameter("camera.wb_blue", 1.38)
+        self.declare_parameter("camera.rotate_180", False)
 
         self.declare_parameter("geometry.small_armor_width_m", 0.135)
         self.declare_parameter("geometry.small_armor_height_m", 0.055)
@@ -421,17 +434,51 @@ class AutoaimNode(Node):
             callback_group=self._imu_cb_group,
         )
         self.create_subscription(SentryVisionCtrl, vision_ctrl_topic, self._on_vision_ctrl, 10)
-        self.create_subscription(
-            Image,
-            image_raw_topic,
-            self._on_image,
-            sensor_qos,
-            callback_group=self._image_cb_group,
-        )
+
+        self._direct_capture = bool(self.get_parameter("camera.direct_capture").value)
+        self._camera_driver = None
+        self._capture_stop_event = threading.Event()
+        self._capture_thread: Optional[threading.Thread] = None
+
+        if self._direct_capture:
+            from rv_camera.galaxy_driver import GalaxyCameraDriver
+
+            self._camera_driver = GalaxyCameraDriver(
+                serial_number=str(self.get_parameter("camera.serial_number").value),
+                width=int(self.get_parameter("camera.width").value),
+                height=int(self.get_parameter("camera.height").value),
+                fps=float(self.get_parameter("camera.fps").value),
+                exposure_us=float(self.get_parameter("camera.exposure_us").value),
+                gain_db=float(self.get_parameter("camera.gain_db").value),
+                wb_rgb=(
+                    float(self.get_parameter("camera.wb_red").value),
+                    float(self.get_parameter("camera.wb_green").value),
+                    float(self.get_parameter("camera.wb_blue").value),
+                ),
+                rotate_180=bool(self.get_parameter("camera.rotate_180").value),
+            )
+            self._camera_driver.start()
+            self._capture_thread = threading.Thread(
+                target=self._direct_capture_loop,
+                name="autoaim_direct_capture",
+                daemon=True,
+            )
+            self._capture_thread.start()
+            capture_mode = "direct_galaxy"
+        else:
+            self.create_subscription(
+                Image,
+                image_raw_topic,
+                self._on_image,
+                sensor_qos,
+                callback_group=self._image_cb_group,
+            )
+            capture_mode = f"topic({image_raw_topic})"
 
         self.get_logger().info(
-            f"AutoaimNode ready | detector={self.detector.active_backend} | tracker={self._tracker_type} | "
-            f"v0={self.projectile.bullet_speed_mps:.1f}m/s | f={self._focal_length_px:.1f}px"
+            f"AutoaimNode ready | capture={capture_mode} | detector={self.detector.active_backend} | "
+            f"tracker={self._tracker_type} | v0={self.projectile.bullet_speed_mps:.1f}m/s | "
+            f"f={self._focal_length_px:.1f}px"
         )
 
     # ------------------------------------------------------------------
@@ -552,12 +599,11 @@ class AutoaimNode(Node):
         with self._directive_lock:
             self._directive = directive
 
-    def _compute_frame_dt(self, msg: Image, now_mono: float) -> float:
-        """优先采用有效的图像 Header 时间戳差值计算 dt，时间戳为 0 或跳变异常时回退 perf_counter。"""
+    def _compute_frame_dt(self, stamp_sec: float, now_mono: float) -> float:
+        """优先采用有效的图像时间戳差值计算 dt，时间戳为 0 或跳变异常时回退 perf_counter。"""
         mono_dt = 0.01 if self._last_frame_mono is None else (now_mono - self._last_frame_mono)
         self._last_frame_mono = now_mono
 
-        stamp_sec = self._stamp_to_sec(msg.header.stamp)
         if math.isfinite(stamp_sec) and stamp_sec > 0.0:
             if self._last_frame_stamp is None:
                 raw_dt = mono_dt
@@ -738,7 +784,13 @@ class AutoaimNode(Node):
         tgt_msg.armor_color = int(2 if self._self_color_id == 1 else 1)
         self._target_pub.publish(tgt_msg)
 
-    def _render_stop_monitor(self, frame: np.ndarray, detections, state_age_sec: float) -> None:
+    def _render_stop_monitor(
+        self,
+        frame: np.ndarray,
+        detections,
+        state_age_sec: float,
+        status_text: str = "",
+    ) -> None:
         """安全停机时刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
         if not self.monitor.enable:
             return
@@ -759,15 +811,84 @@ class AutoaimNode(Node):
             rejected=rejected,
             imu_age_ms=self._last_imu_age_sec * 1000.0,
             state_age_ms=state_age_sec * 1000.0,
+            status_text=status_text,
         )
 
+    def _direct_capture_loop(self) -> None:
+        """同进程直采消费线程：从 GalaxyCameraDriver 取最新 BGR 帧并复用 _process_frame。"""
+        assert self._camera_driver is not None
+        while not self._capture_stop_event.is_set() and rclpy.ok():
+            frame, capture_mono = self._camera_driver.get_frame()
+            if frame is None:
+                time.sleep(0.0005)
+                continue
+
+            now_ros_sec = self.get_clock().now().nanoseconds * 1e-9
+            now_mono = time.perf_counter()
+            if capture_mono > 0.0:
+                elapsed = max(0.0, now_mono - capture_mono)
+                image_stamp_sec = max(0.0, now_ros_sec - elapsed)
+            else:
+                image_stamp_sec = now_ros_sec
+
+            try:
+                self._process_frame(frame, image_stamp_sec)
+            except Exception as exc:
+                self.get_logger().error(
+                    f"Direct capture frame processing error: {exc}",
+                    throttle_duration_sec=1.0,
+                )
+
     def _on_image(self, msg: Image) -> None:
+        image_stamp_sec = self._stamp_to_sec(msg.header.stamp)
+        frame = decode_image_to_bgr(
+            msg.data,
+            height=int(msg.height),
+            width=int(msg.width),
+            encoding=str(msg.encoding),
+            step=int(msg.step),
+        )
+        if frame is None:
+            # 解码失败视为本帧无有效视觉观测：推进跟踪器缺测计时、清零连续开火计数，
+            # 并主动发布安全停机指令，防止 Nano-B / 串口桥沿用历史锁定状态。
+            t0 = time.perf_counter()
+            dt = self._compute_frame_dt(image_stamp_sec, t0)
+            if self._tracker_type == "kalman_cv":
+                self.kf_cv.update(None, dt)
+            else:
+                self.ekf.update(
+                    None,
+                    None,
+                    dt,
+                    target_id=(int(self.ekf.target_id) if self.ekf.initialized else 3),
+                )
+            self.aim_solver.reset_fire_readiness()
+            _, _, hold_yaw, hold_pitch, _, _, gimbal_att_ok = self._read_gimbal_snapshot()
+            self._publish_safe_stop(
+                t0,
+                hold_yaw if gimbal_att_ok else 0.0,
+                hold_pitch if gimbal_att_ok else 0.0,
+                f"invalid image message: encoding={msg.encoding!r}, "
+                f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
+            )
+            if self.monitor.enable:
+                placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
+                self._render_stop_monitor(
+                    placeholder,
+                    [],
+                    self._estimate_state_age_sec(image_stamp_sec),
+                    status_text=f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})",
+                )
+            return
+        self._process_frame(frame, image_stamp_sec)
+
+    def _process_frame(self, frame: np.ndarray, image_stamp_sec: float) -> None:
         t0 = time.perf_counter()
-        dt = self._compute_frame_dt(msg, t0)
+        dt = self._compute_frame_dt(image_stamp_sec, t0)
         inst_fps = 1.0 / dt
         self._fps_ema = inst_fps if self._fps_ema <= 0.0 else (0.9 * self._fps_ema + 0.1 * inst_fps)
 
-        image_stamp = self._stamp_to_sec(msg.header.stamp)
+        image_stamp = float(image_stamp_sec)
 
         imu_quat, imu_age, imu_valid = self._quat_at(image_stamp)
         self._last_imu_age_sec = imu_age
@@ -776,13 +897,13 @@ class AutoaimNode(Node):
             self._publish_safe_stop(t0, 0.0, 0.0, "no valid IMU attitude at frame start")
             return
 
-        frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
         enemy_color_id = 2 if self._self_color_id == 1 else 1
 
         detections = self.detector.detect(frame, enemy_color_id=enemy_color_id)
         candidates = self._build_pose_candidates(detections, imu_quat)
 
-        img_center = np.array([msg.width * 0.5, msg.height * 0.5], dtype=np.float64)
+        img_h, img_w = frame.shape[:2]
+        img_center = np.array([img_w * 0.5, img_h * 0.5], dtype=np.float64)
         best_det, best_pose = self._select_candidate(candidates, img_center)
 
         # 更新 3D 状态跟踪器
@@ -1023,6 +1144,30 @@ class AutoaimNode(Node):
                 imu_age_ms=self._last_imu_age_sec * 1000.0,
                 state_age_ms=self._last_state_age_sec * 1000.0,
             )
+
+
+    def destroy_node(self) -> bool:
+        self._capture_stop_event.set()
+        capture_still_alive = False
+        if self._capture_thread is not None and self._capture_thread.is_alive():
+            self._capture_thread.join(timeout=1.0)
+            capture_still_alive = self._capture_thread.is_alive()
+        if self._camera_driver is not None:
+            try:
+                self._camera_driver.stop()
+            except Exception:
+                pass
+            self._camera_driver = None
+        if capture_still_alive:
+            self.get_logger().warn(
+                "Direct capture thread did not exit within 1.0s; skipping detector.close() to avoid CUDA UAF"
+            )
+        elif hasattr(self, "detector") and hasattr(self.detector, "close"):
+            try:
+                self.detector.close()
+            except Exception:
+                pass
+        return super().destroy_node()
 
 
 def main(args=None) -> None:

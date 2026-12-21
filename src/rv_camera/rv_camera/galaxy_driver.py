@@ -19,6 +19,30 @@ import cv2
 import numpy as np
 
 
+def postprocess_galaxy_frame(
+    frame_np: np.ndarray,
+    rotate_180: bool = False,
+    bayer_cvt_code: int = cv2.COLOR_BayerBG2BGR,
+) -> np.ndarray:
+    """将大恒原始/转换帧统一为 OpenCV 标准 BGR 图像，并按需软件旋转 180°。
+
+    说明：
+      1. 2D 单通道 Bayer 原图直接经 OpenCV 去马赛克（~0.58 ms，替代耗时的
+         raw.convert("RGB")）；OpenCV 的 Bayer 命名与 GenICam/EMVA1288 互为对角反转，
+         哨兵 MER-139-210U3C 的 BayerRG8 (R G / G B) 对应 cv2.COLOR_BayerBG2BGR；
+         若特定机型实拍红蓝反色可切换为 cv2.COLOR_BayerRG2BGR；
+      2. 3 通道数组直接透传（与 PR #15 一致，不做多余 R/B 通道交换）；
+      3. 先完成 Bayer->BGR 再做软件 cv2.rotate(ROTATE_180)，避免翻转破坏 Bayer 阵列顺序。
+    """
+    if frame_np.ndim == 2:
+        bgr_frame = cv2.cvtColor(frame_np, bayer_cvt_code)
+    else:
+        bgr_frame = frame_np
+    if rotate_180:
+        return cv2.rotate(bgr_frame, cv2.ROTATE_180)
+    return bgr_frame
+
+
 class GalaxyCameraDriver:
     """大恒 USB3.0 工业相机非阻塞高帧率采集器。"""
 
@@ -45,6 +69,7 @@ class GalaxyCameraDriver:
         self._gx = None
         self._device_manager = None
         self._cam = None
+        self._bayer_cvt_code: int = cv2.COLOR_BayerBG2BGR
         self._lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_ts: float = 0.0
@@ -97,9 +122,33 @@ class GalaxyCameraDriver:
         self.set_exposure(self.exposure_us)
         self.set_gain(self.gain_db)
         self.set_white_balance(*self.wb_rgb)
+        self._bayer_cvt_code = self._resolve_bayer_cvt_code()
 
         self._cam.stream_on()
         return True
+
+    def _resolve_bayer_cvt_code(self) -> int:
+        """按大恒相机 PixelColorFilter 映射到 OpenCV Bayer->BGR 转换码。"""
+        default_code = cv2.COLOR_BayerBG2BGR
+        if self._cam is None or self._gx is None:
+            return default_code
+        try:
+            if not self._cam.PixelColorFilter.is_implemented():
+                return default_code
+            entry = getattr(self._gx, "GxPixelColorFilterEntry", None)
+            if entry is None:
+                return default_code
+            raw_filter = self._cam.PixelColorFilter.get()
+            filter_val = raw_filter[0] if isinstance(raw_filter, tuple) else raw_filter
+            mapping = {
+                entry.BAYER_RG: cv2.COLOR_BayerBG2BGR,
+                entry.BAYER_BG: cv2.COLOR_BayerRG2BGR,
+                entry.BAYER_GR: cv2.COLOR_BayerGB2BGR,
+                entry.BAYER_GB: cv2.COLOR_BayerGR2BGR,
+            }
+            return mapping.get(filter_val, default_code)
+        except Exception:
+            return default_code
 
     def start(self) -> None:
         if self._cam is None and not self.open():
@@ -145,14 +194,12 @@ class GalaxyCameraDriver:
             raw_np = raw.get_numpy_array()
             if raw_np is None:
                 continue
-            if raw_np.ndim == 2:
-                # 直接用 OpenCV 去马赛克（~0.58 ms），替代 raw.convert("RGB") + RGB2BGR；
-                # 若实拍红蓝反色可切换为 cv2.COLOR_BayerBG2BGR
-                bgr_frame = cv2.cvtColor(raw_np, cv2.COLOR_BayerRG2BGR)
-            else:
-                bgr_frame = raw_np
-            if self.rotate_180:
-                bgr_frame = cv2.rotate(bgr_frame, cv2.ROTATE_180)
+
+            bgr_frame = postprocess_galaxy_frame(
+                raw_np,
+                rotate_180=self.rotate_180,
+                bayer_cvt_code=self._bayer_cvt_code,
+            )
 
             with self._lock:
                 self._latest_frame = bgr_frame

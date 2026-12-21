@@ -124,6 +124,7 @@ class WebDebugMonitor:
         rejected: int = 0,
         imu_age_ms: float = 0.0,
         state_age_ms: float = 0.0,
+        status_text: str = "",
     ) -> Optional[np.ndarray]:
         if not self.enable:
             return None
@@ -170,6 +171,17 @@ class WebDebugMonitor:
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.7,
                 (0, 80, 255) if (i == 4 and fire) else (80, 255, 160),
+                2,
+            )
+
+        if status_text:
+            cv2.putText(
+                vis,
+                status_text,
+                (14, max(190, h // 2)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                (0, 60, 255),
                 2,
             )
 
