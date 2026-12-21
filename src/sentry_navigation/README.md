@@ -4,7 +4,7 @@
 - **架构文档**：[`docs/navigation_architecture.md`](../../docs/navigation_architecture.md)
 - **核心目录**：
   - `maps/rmul_2027/`：静态栅格图 (`occupancy/`) 与红/蓝双视角禁区掩码 (`keepout/`，由 `tools/map_editor/generate_rmul2027_maps.py` 生成)；
-  - `config/nav2_omni_mppi.yaml`：`Theta*` 全局规划 + `MPPI (Omni)` 局部避障参数；
+  - `config/nav2_omni_mppi.yaml`：`NavFn + use_astar`（A*）全局规划 + `MPPI (Omni)` 局部避障参数；
   - `config/twist_mux.yaml`：底盘速度四级优先级仲裁配置。
 
 ## 代码要求与硬性红线

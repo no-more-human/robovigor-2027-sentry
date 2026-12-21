@@ -1,5 +1,11 @@
 # ==============================================================================
 # perception_filter.yaml —— 双雷达融合与车身自滤除参数（Nano-B，base_footprint 系，单位 m）
+#
+# 2026-12-13 v3：两颗雷达"按源分层"，不再共用一条高度带/一个量程
+#   · Mid-360S：360° 远场，0.08~0.65 m 高度带、12 m 量程
+#   · Odin1 Lite：120°×90° 近场补盲，0.02~0.35 m 高度带、只信 3.5 m 内
+#     （原来共用 0.08 m 下限，把 Odin 最值钱的"贴近地面那一截"裁掉了）
+#   · max_pair_dt：两路时间差超过 60 ms 就优先保留全向 Mid，绝不混帧
 # ==============================================================================
 cloud_fusion_node:
   ros__parameters:
@@ -8,16 +14,22 @@ cloud_fusion_node:
     odin_topic: /manifold/device0/cloud/raw
     output_topic: /perception/obstacle_cloud
     enable_odin: true
-    publish_hz: 15.0
+    publish_hz: 10.0
     max_cloud_age_sec: 0.30
+    stale_warn_sec: 2.0
+    max_pair_dt: 0.06
     voxel_size: 0.04
     range_min: 0.15
-    range_max: 12.0
-    # 车身 CropBox：剔除本车 0.30m 半宽内的机身/枪管/轮组，防止把自己当障碍物原地抱死
-    body_half_x: 0.30
-    body_half_y: 0.30
+    # 椭圆车身掩膜，半轴与车体外接圆半径一致
+    body_half_x: 0.315
+    body_half_y: 0.315
     body_z_min: -0.05
     body_z_max: 0.80
-    # 平地障碍高度带 0.08m ~ 0.65m（滤掉地面与过高结构）
-    obstacle_z_min: 0.08
-    obstacle_z_max: 0.65
+    # ---- 远场：Mid-360S ----
+    mid360_range_max: 12.0
+    mid360_z_min: 0.08
+    mid360_z_max: 0.65
+    # ---- 近场：Odin1 Lite ----
+    odin_range_max: 3.5
+    odin_z_min: 0.02
+    odin_z_max: 0.35

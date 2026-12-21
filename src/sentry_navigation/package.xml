@@ -6,12 +6,17 @@
   <maintainer email="captain@robovigor.org">RoboVigor Algorithm Team</maintainer>
   <license>Apache-2.0</license>
   <buildtool_depend>python3-setuptools</buildtool_depend>
+  <exec_depend>sensor_msgs</exec_depend>
+  <exec_depend>nav_msgs</exec_depend>
+  <exec_depend>sentry_perception</exec_depend>
   <exec_depend>rclpy</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>
   <exec_depend>nav2_msgs</exec_depend>
   <exec_depend>navigation2</exec_depend>
   <exec_depend>nav2_bringup</exec_depend>
   <exec_depend>rviz2</exec_depend>
+  <exec_depend>nav2_navfn_planner</exec_depend>
+  <!-- Theta* 已换成 A*；保留这一行只为随时可回退 -->
   <exec_depend>nav2_theta_star_planner</exec_depend>
   <exec_depend>nav2_mppi_controller</exec_depend>
   <exec_depend>twist_mux</exec_depend>

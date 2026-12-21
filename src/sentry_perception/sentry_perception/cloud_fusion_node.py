@@ -4,20 +4,18 @@
 ================================================================================
 模块职责：双雷达点云投影、车身自滤除与融合节点 (cloud_fusion_node.py)
 运行平台：Nano-B (192.168.10.2) / PC Gazebo 仿真
-订阅话题：
-  - /mid360s/points             (PointCloud2, mid360s_link)    : 360° 全向点云
-  - /manifold/device0/cloud/raw (PointCloud2, odin1_lite_link) : 120° 前向稠密点云
-  - TF (base_footprint <- 雷达坐标系，含大 Yaw 实时旋转角)
-发布话题：
-  - /perception/obstacle_cloud  (PointCloud2, base_footprint)  : 水平底盘系障碍点云
 
-【代码要求与队员改进思考方向】
-  两颗雷达均装在大 Yaw 转台上随云台旋转，必须先经实时 TF 投影回不随大 Yaw 转动的水平底盘系
-  `base_footprint`，再用 CropBox 挖掉本车半径内的机身/枪管，最后截取高度带喂给 Nav2。
-  现有基线代码的局限（请导航感知组思考优化）：
-    1. 大 Yaw 高速转动时，若点云时间戳与编码器 `/joint_states` 存在毫秒级偏差，投影后的墙壁会出现旋转拖影；
-    2. 全向轮急加减速车身俯仰微倾时，固定高度阈值 (0.08m) 可能误把远处地面当成障碍物；
-    3. Python 处理高密度双雷达点云 CPU 占用偏高，后期可评估是否改用 C++ PCL 节点实现。
+【2026-12-13 v3：两颗雷达的"数据统一"】
+  1. 按源分层：Mid-360S 走"远场带"(0.08~0.65 m、12 m)，Odin1 走"近场带"
+     (0.02~0.35 m、3.5 m)。原来两颗雷达共用一个高度带和量程，
+     结果 Odin 的近场优势被 0.08 m 下限裁掉、Mid-360S 又被 3 m 截断。
+  2. 时间窗配对：两路帧的时间差超过 max_pair_dt（默认 60 ms）就优先保留全向 Mid，
+     绝不把 100 ms 前的 Odin 帧和刚到的 Mid-360S 帧混在一起（那是"假统一"）。
+  3. 时间戳与 TF：输出用参与融合的最新输入帧时间戳；TF 按各自帧的时间查。
+     大 Yaw 以 3 rad/s 转动时，一帧内相位差 17°，用"最新 TF"投会把 5 m 处的墙抹开 1.5 m。
+  4. 单帧不重复发布：输入没更新就不发（原来 15 Hz 定时器把同一帧发两遍，位置还不一样）。
+  5. 某一路雷达静默 2 s 打 WARN（原来静默 continue，"名义双雷达、实际单雷达"无人发现）。
+  6. 读点/建点云走 numpy 直通，去掉 .tolist() + create_cloud_xyz32。
 ================================================================================
 """
 import math
@@ -27,13 +25,19 @@ import rclpy
 from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import PointCloud2
-from sensor_msgs_py import point_cloud2
+from sensor_msgs.msg import PointCloud2, PointField
 from std_msgs.msg import Header
 from tf2_ros import Buffer, TransformException, TransformListener
 
+_DATATYPE_TO_NP = {
+    PointField.INT8: "<i1", PointField.UINT8: "<u1",
+    PointField.INT16: "<i2", PointField.UINT16: "<u2",
+    PointField.INT32: "<i4", PointField.UINT32: "<u4",
+    PointField.FLOAT32: "<f4", PointField.FLOAT64: "<f8",
+}
 
-def _quat_trans_to_mat(qx: float, qy: float, qz: float, qw: float, tx: float, ty: float, tz: float) -> np.ndarray:
+
+def _quat_trans_to_mat(qx, qy, qz, qw, tx, ty, tz):
     n = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
     if n < 1e-12:
         return np.eye(4)
@@ -48,130 +52,218 @@ def _quat_trans_to_mat(qx: float, qy: float, qz: float, qw: float, tx: float, ty
     return mat
 
 
+def _xyz_from_msg(msg):
+    n = int(msg.width) * int(msg.height)
+    if n == 0 or len(msg.data) == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    step = int(msg.point_step)
+    buf = np.frombuffer(msg.data, dtype=np.uint8)
+    usable = min(n, len(buf) // max(step, 1))
+    if usable == 0:
+        return np.zeros((0, 3), dtype=np.float64)
+    mat = buf[: usable * step].reshape(usable, step)
+    out = np.empty((usable, 3), dtype=np.float64)
+    for i, name in enumerate(("x", "y", "z")):
+        f = next((f for f in msg.fields if f.name == name), None)
+        if f is None:
+            return np.zeros((0, 3), dtype=np.float64)
+        dt = np.dtype(_DATATYPE_TO_NP[int(f.datatype)]).newbyteorder(">" if msg.is_bigendian else "<")
+        col = np.ascontiguousarray(mat[:, int(f.offset): int(f.offset) + dt.itemsize])
+        out[:, i] = col.view(dt).reshape(-1)
+    good = np.all(np.isfinite(out), axis=1)
+    return out[good]
+
+
 class CloudFusionNode(Node):
-    """将随大 Yaw 旋转的双雷达点云统一变换至 base_footprint 并滤除自身车体。"""
-
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__("cloud_fusion_node")
-        self.declare_parameter("target_frame", "base_footprint")
-        self.declare_parameter("mid360_topic", "/mid360s/points")
-        self.declare_parameter("odin_topic", "/manifold/device0/cloud/raw")
-        self.declare_parameter("output_topic", "/perception/obstacle_cloud")
-        self.declare_parameter("enable_odin", True)
-        self.declare_parameter("publish_hz", 15.0)
-        self.declare_parameter("max_cloud_age_sec", 0.30)
-        self.declare_parameter("voxel_size", 0.04)
-        self.declare_parameter("range_min", 0.15)
-        self.declare_parameter("range_max", 12.0)
-        self.declare_parameter("body_half_x", 0.30)
-        self.declare_parameter("body_half_y", 0.30)
-        self.declare_parameter("body_z_min", -0.05)
-        self.declare_parameter("body_z_max", 0.80)
-        self.declare_parameter("obstacle_z_min", 0.08)
-        self.declare_parameter("obstacle_z_max", 0.65)
+        d = self.declare_parameter
+        d("target_frame", "base_footprint")
+        d("mid360_topic", "/mid360s/points")
+        d("odin_topic", "/manifold/device0/cloud/raw")
+        d("output_topic", "/perception/obstacle_cloud")
+        d("enable_odin", True)
+        d("publish_hz", 10.0)
+        d("max_cloud_age_sec", 0.30)
+        d("stale_warn_sec", 2.0)
+        d("max_pair_dt", 0.06)          # 两路时间差超过它就优先保留全向 Mid
+        d("voxel_size", 0.04)
+        d("range_min", 0.15)
+        d("body_half_x", 0.315)
+        d("body_half_y", 0.315)
+        d("body_z_min", -0.05)
+        d("body_z_max", 0.80)
+        # 远场：Mid-360S
+        d("mid360_range_max", 12.0)
+        d("mid360_z_min", 0.08)
+        d("mid360_z_max", 0.65)
+        # 近场：Odin1 Lite
+        d("odin_range_max", 3.5)
+        d("odin_z_min", 0.02)
+        d("odin_z_max", 0.35)
 
-        self.target_frame = str(self.get_parameter("target_frame").value)
-        self.voxel = float(self.get_parameter("voxel_size").value)
-        self.max_age = float(self.get_parameter("max_cloud_age_sec").value)
-        self.r_min = float(self.get_parameter("range_min").value)
-        self.r_max = float(self.get_parameter("range_max").value)
-        self.bx = float(self.get_parameter("body_half_x").value)
-        self.by = float(self.get_parameter("body_half_y").value)
-        self.bz_min = float(self.get_parameter("body_z_min").value)
-        self.bz_max = float(self.get_parameter("body_z_max").value)
-        self.oz_min = float(self.get_parameter("obstacle_z_min").value)
-        self.oz_max = float(self.get_parameter("obstacle_z_max").value)
+        g = self.get_parameter
+        self.target_frame = str(g("target_frame").value)
+        self.voxel = float(g("voxel_size").value)
+        self.max_age = float(g("max_cloud_age_sec").value)
+        self.stale_warn = float(g("stale_warn_sec").value)
+        self.max_pair_dt = float(g("max_pair_dt").value)
+        self.r_min = float(g("range_min").value)
+        self.bx = float(g("body_half_x").value)
+        self.by = float(g("body_half_y").value)
+        self.bz_min = float(g("body_z_min").value)
+        self.bz_max = float(g("body_z_max").value)
+        self.enable_odin = bool(g("enable_odin").value)
+        self.spec = {
+            "mid360": dict(zmin=float(g("mid360_z_min").value), zmax=float(g("mid360_z_max").value),
+                           rmax=float(g("mid360_range_max").value), warn=None),
+            "odin": dict(zmin=float(g("odin_z_min").value), zmax=float(g("odin_z_max").value),
+                         rmax=float(g("odin_range_max").value), warn=None),
+        }
 
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
-        qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=2)
+        qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT,
+                         history=HistoryPolicy.KEEP_LAST, depth=2)
 
         self._latest = {"mid360": None, "odin": None}
-        self.create_subscription(
-            PointCloud2, str(self.get_parameter("mid360_topic").value), lambda m: self._store("mid360", m), qos
-        )
-        if bool(self.get_parameter("enable_odin").value):
-            self.create_subscription(
-                PointCloud2, str(self.get_parameter("odin_topic").value), lambda m: self._store("odin", m), qos
-            )
+        self._last_warn_ns = {"mid360": 0, "odin": 0}
+        self._last_pub_key = None
 
-        self.pub = self.create_publisher(PointCloud2, str(self.get_parameter("output_topic").value), 5)
-        self.create_timer(1.0 / float(self.get_parameter("publish_hz").value), self._on_timer)
-        self.get_logger().info("CloudFusionNode started.")
+        self.create_subscription(PointCloud2, str(g("mid360_topic").value),
+                                 lambda m: self._store("mid360", m), qos)
+        if self.enable_odin:
+            self.create_subscription(PointCloud2, str(g("odin_topic").value),
+                                     lambda m: self._store("odin", m), qos)
 
-    def _store(self, key: str, msg: PointCloud2) -> None:
-        self._latest[key] = (msg, self.get_clock().now())
+        self.pub = self.create_publisher(PointCloud2, str(g("output_topic").value), 5)
+        self.create_timer(1.0 / float(g("publish_hz").value), self._on_timer)
+        self.get_logger().info(
+            "CloudFusionNode v3: mid360 z=[%.2f,%.2f] r<=%.1fm | odin z=[%.2f,%.2f] r<=%.1fm | "
+            "pair_dt<=%.0fms | body=±%.2fm" % (
+                self.spec["mid360"]["zmin"], self.spec["mid360"]["zmax"], self.spec["mid360"]["rmax"],
+                self.spec["odin"]["zmin"], self.spec["odin"]["zmax"], self.spec["odin"]["rmax"],
+                self.max_pair_dt * 1000.0, self.bx))
 
-    def _filter_cloud(self, pts_lidar: np.ndarray, tf_mat: np.ndarray) -> np.ndarray:
-        pts = pts_lidar[np.all(np.isfinite(pts_lidar), axis=1)]
-        if len(pts) == 0:
+    # ------------------------------------------------------------------ 输入
+    def _store(self, key, msg):
+        self._latest[key] = (msg, self.get_clock().now().nanoseconds)
+
+    def _stamp_ns(self, key):
+        e = self._latest[key]
+        return 0 if e is None else (e[0].header.stamp.sec * 1_000_000_000 + e[0].header.stamp.nanosec)
+
+    # ------------------------------------------------------------------ 过滤
+    def _filter(self, pts_lidar, tf_mat, key):
+        if len(pts_lidar) == 0:
             return np.zeros((0, 3), dtype=np.float32)
+        s = self.spec[key]
+        pts = pts_lidar @ tf_mat[:3, :3].T + tf_mat[:3, 3]
+        dist = np.hypot(pts[:, 0], pts[:, 1])
+        in_body = (((pts[:, 0] / self.bx)**2 + (pts[:, 1] / self.by)**2 <= 1.0)
+                   & (pts[:, 2] >= self.bz_min) & (pts[:, 2] <= self.bz_max))
+        keep = ((dist >= self.r_min) & (dist <= s["rmax"]) & (~in_body)
+                & (pts[:, 2] >= s["zmin"]) & (pts[:, 2] <= s["zmax"]))
+        return pts[keep].astype(np.float32)
 
-        pts_base = pts @ tf_mat[:3, :3].T + tf_mat[:3, 3]
-        dist = np.hypot(pts_base[:, 0], pts_base[:, 1])
-        in_body = (
-            (np.abs(pts_base[:, 0]) <= self.bx)
-            & (np.abs(pts_base[:, 1]) <= self.by)
-            & (pts_base[:, 2] >= self.bz_min)
-            & (pts_base[:, 2] <= self.bz_max)
-        )
-        keep = (
-            (dist >= self.r_min)
-            & (dist <= self.r_max)
-            & (~in_body)
-            & (pts_base[:, 2] >= self.oz_min)
-            & (pts_base[:, 2] <= self.oz_max)
-        )
-        return pts_base[keep].astype(np.float32)
+    def _voxel(self, pts):
+        if self.voxel <= 0.0 or len(pts) == 0:
+            return pts
+        q = np.round(pts / self.voxel).astype(np.int32)
+        view = np.ascontiguousarray(q).view([("x", "<i4"), ("y", "<i4"), ("z", "<i4")]).ravel()
+        _, idx = np.unique(view, return_index=True)
+        return pts[np.sort(idx)]
 
-    def _on_timer(self) -> None:
-        now = self.get_clock().now()
-        clouds = []
+    # ------------------------------------------------------------------ 主循环
+    def _on_timer(self):
+        now_ns = self.get_clock().now().nanoseconds
+        cand = {}          # key -> (pts, stamp_ns)
 
         for key in ("mid360", "odin"):
+            if key == "odin" and not self.enable_odin:
+                continue
             entry = self._latest[key]
             if entry is None:
+                self._warn(key, now_ns, "从未收到数据")
                 continue
-            msg, recv_time = entry
-            if (now - recv_time).nanoseconds * 1e-9 > self.max_age:
+            msg, recv_ns = entry
+            if not 0 <= (now_ns - recv_ns) * 1e-9 <= self.max_age:
+                self._warn(key, now_ns, f"{(now_ns - recv_ns) * 1e-9:.2f}s 没有新帧")
                 continue
+            stamp = msg.header.stamp
             try:
                 tf = self.tf_buffer.lookup_transform(
-                    self.target_frame, msg.header.frame_id, rclpy.time.Time(), timeout=Duration(seconds=0.02)
-                )
+                    self.target_frame, msg.header.frame_id, stamp, timeout=Duration(seconds=0.02))
             except TransformException as exc:
-                self.get_logger().warn(f"TF {self.target_frame}<-{msg.header.frame_id} missing: {exc}", throttle_duration_sec=2.0)
+                self.get_logger().warn(
+                    f"TF {self.target_frame}<-{msg.header.frame_id} missing: {exc}",
+                    throttle_duration_sec=2.0)
                 continue
-
             q, t = tf.transform.rotation, tf.transform.translation
-            tf_mat = _quat_trans_to_mat(q.x, q.y, q.z, q.w, t.x, t.y, t.z)
+            mat = _quat_trans_to_mat(q.x, q.y, q.z, q.w, t.x, t.y, t.z)
+            cand[key] = (self._filter(_xyz_from_msg(msg), mat, key),
+                         stamp.sec * 1_000_000_000 + stamp.nanosec)
 
-            raw_pts = (
-                point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"), skip_nans=True)
-                if hasattr(point_cloud2, "read_points_numpy")
-                else np.array(
-                    [[p[0], p[1], p[2]] for p in point_cloud2.read_points(msg, field_names=("x", "y", "z"), skip_nans=True)],
-                    dtype=np.float32,
-                )
-            )
-            clouds.append(self._filter_cloud(np.asarray(raw_pts, dtype=np.float64).reshape(-1, 3), tf_mat))
+        if not cand:
+            return
+        if len(cand) == 2:
+            skew = abs(cand["mid360"][1] - cand["odin"][1]) * 1e-9
+            if skew > self.max_pair_dt:
+                # Prefer full coverage unless the Mid frame contains no usable points.
+                key = "mid360" if len(cand["mid360"][0]) else "odin"
+                cand = {key: cand[key]}
 
-        if clouds and any(len(c) > 0 for c in clouds):
-            merged = np.vstack([c for c in clouds if len(c) > 0])
-            if self.voxel > 0.0 and len(merged) > 0:
-                keys = np.floor(merged / self.voxel).astype(np.int64)
-                _, idx = np.unique(keys, axis=0, return_index=True)
-                merged = merged[np.sort(idx)]
-        else:
-            merged = np.zeros((0, 3), dtype=np.float32)
+        # Failed transforms remain eligible for retry on the next timer tick.
+        key_pair = tuple((key, value[1]) for key, value in cand.items())
+        if key_pair == self._last_pub_key:
+            return
+
+        clouds = [v[0] for v in cand.values() if len(v[0])]
+        stamp_list = [v[1] for v in cand.values()]
+        merged = self._voxel(np.vstack(clouds)) if clouds else np.zeros((0, 3), dtype=np.float32)
 
         hdr = Header()
-        hdr.stamp = now.to_msg()
+        if stamp_list:
+            newest = max(stamp_list)
+            hdr.stamp.sec = int(newest // 1_000_000_000)
+            hdr.stamp.nanosec = int(newest % 1_000_000_000)
+        else:
+            hdr.stamp = self.get_clock().now().to_msg()
         hdr.frame_id = self.target_frame
-        self.pub.publish(point_cloud2.create_cloud_xyz32(hdr, merged.tolist()))
+        self.pub.publish(self._to_msg(hdr, merged.astype(np.float32)))
+        self._last_pub_key = key_pair
+
+    def _warn(self, key, now_ns, reason):
+        if (now_ns - self._last_warn_ns[key]) * 1e-9 < self.stale_warn:
+            return
+        self._last_warn_ns[key] = now_ns
+        if key == "odin":
+            self.get_logger().warn(
+                f"Odin 点云 {reason}：近场补盲失效（/scan_near 也没数据）。"
+                f"检查 odin_ros_driver_rev1 是否安装、/manifold/device0/cloud/raw 是否在发")
+        else:
+            self.get_logger().warn(f"Mid-360S 点云 {reason}：检查 livox_ros_driver2")
+
+    @staticmethod
+    def _to_msg(hdr, pts):
+        msg = PointCloud2()
+        msg.header = hdr
+        msg.height = 1
+        msg.width = int(pts.shape[0])
+        msg.fields = [
+            PointField(name="x", offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name="y", offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name="z", offset=8, datatype=PointField.FLOAT32, count=1),
+        ]
+        msg.is_bigendian = False
+        msg.point_step = 12
+        msg.row_step = 12 * int(pts.shape[0])
+        msg.is_dense = True
+        msg.data = np.ascontiguousarray(pts).tobytes()
+        return msg
 
 
-def main(args=None) -> None:
+def main(args=None):
     rclpy.init(args=args)
     node = CloudFusionNode()
     try:

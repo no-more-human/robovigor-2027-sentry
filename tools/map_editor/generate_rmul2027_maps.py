@@ -20,7 +20,6 @@
 """
 import argparse
 from pathlib import Path
-import shutil
 from typing import List, Tuple
 import xml.etree.ElementTree as ET
 

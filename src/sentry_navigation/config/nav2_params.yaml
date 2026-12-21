@@ -1,3 +1,4 @@
+# Gazebo DWB | m, s, rad
 amcl:
   ros__parameters:
     use_sim_time: True
@@ -7,16 +8,16 @@ amcl:
     alpha4: 0.2
     alpha5: 0.2
     base_frame_id: "base_link"
-    beam_skip_distance: 0.5
+    beam_skip_distance: 0.30
     beam_skip_error_threshold: 0.9
     beam_skip_threshold: 0.3
-    do_beamskip: false
+    do_beamskip: true
     global_frame_id: "map"
     lambda_short: 0.1
     laser_likelihood_max_dist: 2.0
     laser_max_range: 15.0
     laser_min_range: -1.0
-    laser_model_type: "likelihood_field"
+    laser_model_type: "likelihood_field_prob"
     max_beams: 60
     max_particles: 2000
     min_particles: 500
@@ -38,8 +39,6 @@ amcl:
     z_rand: 0.5
     z_short: 0.05
     scan_topic: /scan_slam
-    # 仿真地图与 Gazebo world 对齐，AMCL 直接使用 Gazebo 出生点的坐标。
-    # 地图 YAML 的 origin 表示栅格左下角的位置。更换出生点或地图坐标系时调整初始位姿。
     set_initial_pose: true
     initial_pose:
       x: 1.25
@@ -56,10 +55,6 @@ bt_navigator:
     bt_loop_duration: 10
     default_server_timeout: 20
     wait_for_service_timeout: 1000
-    # 'default_nav_through_poses_bt_xml' and 'default_nav_to_pose_bt_xml' are use defaults:
-    # nav2_bt_navigator/navigate_to_pose_w_replanning_and_recovery.xml
-    # nav2_bt_navigator/navigate_through_poses_w_replanning_and_recovery.xml
-    # They can be set here or via a RewrittenYaml remap from a parent launch file to Nav2.
     plugin_lib_names:
       - nav2_compute_path_to_pose_action_bt_node
       - nav2_compute_path_through_poses_action_bt_node
@@ -126,64 +121,64 @@ controller_server:
     min_theta_velocity_threshold: 0.001
     failure_tolerance: 0.3
     progress_checker_plugin: "progress_checker"
-    goal_checker_plugins: ["general_goal_checker"] # "precise_goal_checker"
+    goal_checker_plugins: ["general_goal_checker"]
     controller_plugins: ["FollowPath"]
 
-    # Progress checker parameters
     progress_checker:
       plugin: "nav2_controller::SimpleProgressChecker"
       required_movement_radius: 0.5
       movement_time_allowance: 10.0
-    # Goal checker parameters
-    #precise_goal_checker:
-    #  plugin: "nav2_controller::SimpleGoalChecker"
-    #  xy_goal_tolerance: 0.25
-    #  yaw_goal_tolerance: 0.25
-    #  stateful: True
+
     general_goal_checker:
       stateful: True
       plugin: "nav2_controller::SimpleGoalChecker"
       xy_goal_tolerance: 0.25
       yaw_goal_tolerance: 0.25
-    # DWB parameters
+
     FollowPath:
       plugin: "dwb_core::DWBLocalPlanner"
-      debug_trajectory_details: True
-      min_vel_x: 0.0
-      min_vel_y: -0.4
-      max_vel_x: 0.4
-      max_vel_y: 0.4
+      debug_trajectory_details: False
+      publish_transformed_plan: True
+
+      min_vel_x: -1.2
+      min_vel_y: -1.2
+      max_vel_x: 1.2
+      max_vel_y: 1.2
       max_vel_theta: 1.0
       min_speed_xy: 0.0
-      max_speed_xy: 0.4
+      max_speed_xy: 1.2
       min_speed_theta: 0.0
-      # Add high threshold velocity for turtlebot 3 issue.
-      # https://github.com/ROBOTIS-GIT/turtlebot3_simulations/issues/75
-      acc_lim_x: 1.0
-      acc_lim_y: 1.0
+
+      acc_lim_x: 1.5
+      acc_lim_y: 1.5
       acc_lim_theta: 2.0
-      decel_lim_x: -1.0
-      decel_lim_y: -1.0
+      decel_lim_x: -2.0
+      decel_lim_y: -2.0
       decel_lim_theta: -2.0
-      vx_samples: 20
-      vy_samples: 20
-      vtheta_samples: 20
+      vx_samples: 11
+      vy_samples: 15
+      vtheta_samples: 13
       sim_time: 1.7
-      linear_granularity: 0.05
+      linear_granularity: 0.03
       angular_granularity: 0.025
       transform_tolerance: 0.2
       xy_goal_tolerance: 0.25
       trans_stopped_velocity: 0.1
       short_circuit_trajectory_evaluation: True
       stateful: True
-      critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
+
+      critics: ["RotateToGoal", "Oscillation", "BaseObstacle", "ObstacleFootprint", "GoalAlign", "PathAlign", "PathDist", "GoalDist"]
+      # Reject collisions along the full trajectory without accumulating soft costs.
       BaseObstacle.scale: 0.02
-      PathAlign.scale: 32.0
+      BaseObstacle.sum_scores: False
+      ObstacleFootprint.scale: 0.02
+      Oscillation.scale: 1.0
+      PathAlign.scale: 0.8
       PathAlign.forward_point_distance: 0.1
-      GoalAlign.scale: 24.0
+      GoalAlign.scale: 4.0
       GoalAlign.forward_point_distance: 0.1
-      PathDist.scale: 32.0
-      GoalDist.scale: 24.0
+      PathDist.scale: 24.0
+      GoalDist.scale: 20.0
       RotateToGoal.scale: 32.0
       RotateToGoal.slowing_factor: 5.0
       RotateToGoal.lookahead_time: -1.0
@@ -191,86 +186,111 @@ controller_server:
 local_costmap:
   local_costmap:
     ros__parameters:
-      update_frequency: 5.0
-      publish_frequency: 2.0
+      update_frequency: 10.0
+      publish_frequency: 5.0
       global_frame: world
       robot_base_frame: base_link
       use_sim_time: True
       rolling_window: true
-      width: 3
-      height: 3
+      width: 6
+      height: 6
       resolution: 0.05
-      robot_radius: 0.30
-      plugins: ["voxel_layer", "inflation_layer"]
-      inflation_layer:
-        plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
-        inflation_radius: 0.55
-      voxel_layer:
-        plugin: "nav2_costmap_2d::VoxelLayer"
-        enabled: True
-        publish_voxel_map: True
-        origin_z: 0.0
-        z_resolution: 0.05
-        z_voxels: 16
-        max_obstacle_height: 2.0
-        mark_threshold: 0
-        observation_sources: scan
-        scan:
-          topic: /scan_slam
-          max_obstacle_height: 2.0
-          clearing: True
-          marking: True
-          data_type: "LaserScan"
-          raytrace_max_range: 6.0
-          raytrace_min_range: 0.3
-          obstacle_max_range: 5.0
-          obstacle_min_range: 0.3
+      robot_radius: 0.36
+      footprint_padding: 0.02
+      plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
+      filters: ["keepout_filter"]
+      keepout_filter:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: false  # Enabled only in fixed-world simulation with a mask server.
+        filter_info_topic: "/costmap_filter_info"
+
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
+
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        # Projected LaserScan in base_link can lie slightly below world z=0.
+        min_obstacle_height: -0.15
+        max_obstacle_height: 0.8
+        observation_sources: scan
+        scan:
+          topic: /scan_obstacles
+          min_obstacle_height: -0.15
+          max_obstacle_height: 0.8
+          clearing: True
+          marking: True
+          # Empty projection bins are not proof of free space.
+          inf_is_valid: False
+          data_type: "LaserScan"
+          raytrace_max_range: 5.0
+          raytrace_min_range: 0.35
+          obstacle_max_range: 4.0
+          obstacle_min_range: 0.35
+
+      # Soft cost band. Keep robot_radius unchanged.
+      inflation_layer:
+        plugin: "nav2_costmap_2d::InflationLayer"
+        inflation_radius: 0.425
+        cost_scaling_factor: 2.8
+
       always_send_full_costmap: True
 
 global_costmap:
   global_costmap:
     ros__parameters:
-      update_frequency: 1.0
-      publish_frequency: 1.0
+      update_frequency: 4.0
+      publish_frequency: 2.0
       global_frame: map
       robot_base_frame: base_link
       use_sim_time: True
-      robot_radius: 0.30
+      # Plan outside the 0.45 m braking envelope.
+      robot_radius: 0.45
+      footprint_padding: 0.02
       resolution: 0.05
       track_unknown_space: true
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
-      obstacle_layer:
-        plugin: "nav2_costmap_2d::ObstacleLayer"
-        enabled: True
-        observation_sources: scan
-        scan:
-          topic: /scan_slam
-          max_obstacle_height: 2.0
-          clearing: True
-          marking: True
-          data_type: "LaserScan"
-          raytrace_max_range: 6.0
-          raytrace_min_range: 0.3
-          obstacle_max_range: 5.0
-          obstacle_min_range: 0.3
+      filters: ["keepout_filter"]
+      keepout_filter:
+        plugin: "nav2_costmap_2d::KeepoutFilter"
+        enabled: false  # Enabled only in fixed-world simulation with a mask server.
+        filter_info_topic: "/costmap_filter_info"
+
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
+
+      obstacle_layer:
+        plugin: "nav2_costmap_2d::ObstacleLayer"
+        enabled: True
+        min_obstacle_height: -0.15
+        observation_sources: scan
+        scan:
+          topic: /scan_obstacles
+          min_obstacle_height: -0.15
+          max_obstacle_height: 0.8
+          clearing: True
+          marking: True
+          # Empty projection bins are not proof of free space.
+          inf_is_valid: False
+          data_type: "LaserScan"
+          raytrace_max_range: 6.0
+          raytrace_min_range: 0.35
+          obstacle_max_range: 5.0
+          obstacle_min_range: 0.35
+
+      # Extra two grid cells around the nominal guard radius.
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
         inflation_radius: 0.55
+        cost_scaling_factor: 2.8
+
       always_send_full_costmap: True
 
 map_server:
   ros__parameters:
     use_sim_time: True
-    # Overridden in launch by the "map" launch configuration or provided default value.
-    # To use in yaml, remove the default "map" value in the tb3_simulation_launch.py file & provide full path to map below.
     yaml_filename: ""
 
 map_saver:
@@ -289,8 +309,8 @@ planner_server:
     GridBased:
       plugin: "nav2_navfn_planner/NavfnPlanner"
       tolerance: 0.5
-      use_astar: false
-      allow_unknown: true
+      use_astar: true
+      allow_unknown: false
 
 smoother_server:
   ros__parameters:
@@ -348,11 +368,21 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.4, 0.4, 1.0]
-    min_velocity: [-0.4, -0.4, -1.0]
-    max_accel: [1.0, 1.0, 2.0]
-    max_decel: [-1.0, -1.0, -2.0]
+    max_velocity: [1.2, 1.2, 1.0]
+    min_velocity: [-1.2, -1.2, -1.0]
+    max_accel: [1.5, 1.5, 2.0]
+    max_decel: [-2.0, -2.0, -2.0]
     odom_topic: "odom"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]
-    velocity_timeout: 1.0
+    velocity_timeout: 0.25
+
+sim_guard:
+  ros__parameters:
+    radius: 0.45
+    delay: 0.30
+    brake: 1.5
+    timeout: 0.30
+    max_speed: 1.2
+    travel_spin: false
+    spin_rate: 0.35

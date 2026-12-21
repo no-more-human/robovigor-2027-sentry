@@ -15,7 +15,7 @@ flowchart LR
     RSP --> FUSE
     FUSE -->|"/perception/obstacle_cloud"| ICP["relocalizer_node (开局重定位)"]
     FUSE --> SCAN["pointcloud_to_laserscan (360度 /scan)"]
-    FUSE --> NAV["Nav2: Theta* + MPPI (Omni)"]
+    FUSE --> NAV["Nav2: A* + MPPI (Omni)"]
     SCAN --> NAV
     PLIO -->|"odom -> base_footprint"| NAV
     ICP -->|"map -> odom"| NAV

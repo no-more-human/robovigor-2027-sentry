@@ -124,7 +124,7 @@ ssh robovigor@192.168.10.12  # nano2（重装）
    docker compose -f docker/docker-compose.yml --profile nav build      # Nano-B
    ```
 4. **Nano-A 硬件与模型准备**：安装大恒 ARM64 Galaxy SDK (`libgxiapi.so` + `gxipy`)、放入 `.onnx` 权重并运行 `scripts/build_trt_engine.sh` 编译 FP16 `.engine`、更新 `sentry_autoaim.yaml` 内外参。
-5. **启动容器并验收**（查 `docker logs`、`ros2 topic hz /camera/image_raw` 与 `/gimbal/state`）：
+5. **启动容器并验收**（默认直采查 `docker logs` 中的 `capture=direct_galaxy` 与 `ros2 topic hz /gimbal/state`；如需验收 `/camera/image_raw` 话题请显式传入 `direct_capture:=false`）：
    ```bash
    # Nano-A 自瞄板 (192.168.10.1)
    docker compose -f docker/docker-compose.yml --profile vision up -d

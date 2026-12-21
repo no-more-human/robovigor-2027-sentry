@@ -33,6 +33,9 @@ setup(
     description='Nav2 omni MPPI navigation with Keepout filter for RMUL 2027',
     license='Apache-2.0',
     entry_points={'console_scripts': [
+        'sim_guard = sentry_navigation.sim_guard:main',
         'send_goal = sentry_navigation.send_goal:main',
+        'corner_speed_limiter = sentry_navigation.corner_speed_limiter:main',
+        'travel_spin = sentry_navigation.travel_spin:main',
     ]},
 )

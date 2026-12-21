@@ -1,0 +1,43 @@
+# ==============================================================================
+# corner_speed_limiter.yaml —— 直道满速 / 拐角收油 / 突发障碍急停（v2）
+#
+# 接线：controller_server → /cmd_vel_nav_raw → 本节点 → /cmd_vel_nav → twist_mux
+#
+# 实测基准（真实地图，红方出生点 → 中央控制区，10.6 m 路径）：
+#   直道 2.20 m/s，拐角最低 1.20 m/s，平均 1.72 m/s，比恒速 2.2 多花 28% 时间。
+#
+# ── v2 新增：突发障碍急停 ─────────────────────────────────────────────────────
+#   · 近场扇区跟着"运动方向"走（全向底盘横移时，车头方向不是危险方向）
+#   · 突然出现（上帧空、本帧 <1.0 m）或接近速率 >1.2 m/s → 锁存 0.6 s 急停
+#   · 扇区内 <0.40 m → 立即 factor=0（绕过斜率限制）
+#   · /corner_brake_state (Bool) 可观察是否在急停
+# ==============================================================================
+corner_speed_limiter:
+  ros__parameters:
+    enabled: true
+    # ---- 速度剖面 ----
+    v_top: 2.6                  # 必须与 nav2_omni_mppi.yaml 的 FollowPath.vx_max 一致
+    v_min: 1.30                 # 拐角最低；低于 0.8 会让 progress_checker 误判"卡住"
+    a_lat: 4.0                  # 侧向加速度预算（全向轮 + 场地 μ≈0.5）
+    a_brake: 3.0                # 制动减速度预算
+    lookahead_m: 1.2            # 看前方 1.2 m 内的累计转角
+    turn_gain: 0.35             # 每弧度收多少油：90°(1.57 rad) → 收到 55%
+    smooth_window: 7            # 路径滑动平均窗口，压掉 0.05 m 栅格锯齿
+    factor_slew_per_s: 2.5      # factor 每秒最大变化（越大越激进）
+    # ---- 近场扇区 ----
+    scan_topic: "/scan"
+    scan_half_angle_deg: 60.0   # 扇区半宽，以运动方向为中心
+    obstacle_slow_start_m: 1.60
+    stop_clearance_m: 0.45
+    # ---- 突发障碍急停 ----
+    emergency_stop_m: 0.40      # 硬门限，略大于车半径 0.315
+    sudden_appear_far_m: 2.00   # 上一帧"≥这个距离"算空地
+    sudden_appear_near_m: 1.00  # 这一帧"≤这个距离"算突然出现
+    approach_rate_mps: 1.20     # 接近速率门限（对方朝你冲时触发）
+    brake_latch_sec: 0.60       # 急停锁存时长
+    emergency_slew_bypass: true # 急停绕过斜率限制（立即停）
+    # ---- 其他 ----
+    path_timeout_sec: 1.0
+    rate_hz: 20.0
+    cmd_in_topic: "/cmd_vel_nav_raw"
+    cmd_out_topic: "/cmd_vel_nav"
