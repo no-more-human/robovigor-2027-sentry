@@ -60,8 +60,11 @@ class GimbalBridgeNode(Node):
         self.rx_poll_hz: float = float(self.get_parameter("rx_poll_hz").value)
         self.legacy_9byte_tx: bool = bool(self.get_parameter("legacy_9byte_tx").value)
 
-        # 拆分为独立发送/连接锁，避免阻塞读串口期间阻塞 _send_cmd_packet 写串口
+        # 拆分为独立发送/连接锁与协议解析锁：
+        # - _tx_lock 仅保护开关串口与 _send_cmd_packet，避免阻塞读串口期间阻塞发送；
+        # - _parser_lock 专用于互斥 _unpacker.reset() 与 feed()，不阻塞 TX 写入。
         self._tx_lock = threading.Lock()
+        self._parser_lock = threading.Lock()
         self._serial: serial.Serial | None = None
         self._serial_ready = False
         self._shutting_down = False
@@ -119,7 +122,8 @@ class GimbalBridgeNode(Node):
                 )
                 if os.path.exists("/bin/setserial"):
                     os.system(f"/bin/setserial {self.serial_port_path} low_latency >/dev/null 2>&1")
-                self._unpacker.reset()
+                with self._parser_lock:
+                    self._unpacker.reset()
                 self._serial = ser
                 self._serial_ready = True
                 self.get_logger().info(f"Connected to gimbal serial: {self.serial_port_path}")
@@ -147,8 +151,17 @@ class GimbalBridgeNode(Node):
                     pass
 
     def _on_reconnect_timer(self) -> None:
-        if not self._serial_ready and not self._shutting_down:
+        if self._shutting_down:
+            return
+        if not self._serial_ready:
             self._connect_serial()
+        with self._tx_lock:
+            if not self._shutting_down and not self._rx_thread.is_alive():
+                self.get_logger().error("Gimbal RX thread unexpectedly exited, restarting")
+                self._rx_thread = threading.Thread(
+                    target=self._rx_loop, name="gimbal_serial_rx", daemon=True
+                )
+                self._rx_thread.start()
 
     def _rx_loop(self) -> None:
         while not self._shutting_down:
@@ -173,14 +186,21 @@ class GimbalBridgeNode(Node):
             if self._shutting_down:
                 break
 
-            for frame in self._unpacker.feed(chunk):
-                if frame.cmd_id == CMD_ID_GIMBAL_STATE:
-                    try:
-                        payload = GimbalStatePayload.from_bytes(frame.payload)
-                    except ValueError as exc:
-                        self.get_logger().warn(f"Invalid 0x0101 length: {exc}")
-                        continue
-                    self._publish_gimbal_state(payload)
+            try:
+                with self._parser_lock:
+                    frames = list(self._unpacker.feed(chunk))
+                for frame in frames:
+                    if frame.cmd_id == CMD_ID_GIMBAL_STATE:
+                        try:
+                            payload = GimbalStatePayload.from_bytes(frame.payload)
+                        except ValueError as exc:
+                            self.get_logger().warn(f"Invalid 0x0101 length: {exc}")
+                            continue
+                        self._publish_gimbal_state(payload)
+            except Exception as exc:
+                if self._shutting_down:
+                    break
+                self.get_logger().error(f"Gimbal RX parse/publish error: {exc}")
 
     def _publish_gimbal_state(self, p: GimbalStatePayload) -> None:
         msg = GimbalState()

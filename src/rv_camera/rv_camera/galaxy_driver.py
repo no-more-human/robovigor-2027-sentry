@@ -34,6 +34,20 @@ def postprocess_galaxy_frame(
       2. 3 通道数组直接透传（与 PR #15 一致，不做多余 R/B 通道交换）；
       3. 先完成 Bayer->BGR 再做软件 cv2.rotate(ROTATE_180)，避免翻转破坏 Bayer 阵列顺序。
     """
+    if frame_np.dtype != np.uint8:
+        if frame_np.dtype == np.uint16:
+            peak = int(frame_np.max()) if frame_np.size > 0 else 0
+            if peak > 4095:
+                frame_np = (frame_np >> 8).astype(np.uint8)
+            elif peak > 1023:
+                frame_np = (frame_np >> 4).astype(np.uint8)
+            elif peak > 255:
+                frame_np = (frame_np >> 2).astype(np.uint8)
+            else:
+                frame_np = frame_np.astype(np.uint8)
+        else:
+            frame_np = np.clip(frame_np, 0, 255).astype(np.uint8)
+
     if frame_np.ndim == 2:
         bgr_frame = cv2.cvtColor(frame_np, bayer_cvt_code)
     else:
@@ -146,6 +160,9 @@ class GalaxyCameraDriver:
                 entry.BAYER_GR: cv2.COLOR_BayerGB2BGR,
                 entry.BAYER_GB: cv2.COLOR_BayerGR2BGR,
             }
+            none_val = getattr(entry, "NONE", None)
+            if none_val is not None:
+                mapping[none_val] = cv2.COLOR_GRAY2BGR
             return mapping.get(filter_val, default_code)
         except Exception:
             return default_code
