@@ -126,6 +126,8 @@ class GimbalBridgeNode(Node):
                     self._unpacker.reset()
                 self._serial = ser
                 self._serial_ready = True
+                # 重连后清除停止包已发标志，确保断线期间被丢弃的超时停火包能被看门狗补发
+                self._timeout_zero_sent = False
                 self.get_logger().info(f"Connected to gimbal serial: {self.serial_port_path}")
                 return True
             except Exception as exc:

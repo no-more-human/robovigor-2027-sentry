@@ -23,6 +23,7 @@ def postprocess_galaxy_frame(
     frame_np: np.ndarray,
     rotate_180: bool = False,
     bayer_cvt_code: int = cv2.COLOR_BayerBG2BGR,
+    uint16_shift: int = 8,
 ) -> np.ndarray:
     """将大恒原始/转换帧统一为 OpenCV 标准 BGR 图像，并按需软件旋转 180°。
 
@@ -31,20 +32,15 @@ def postprocess_galaxy_frame(
          raw.convert("RGB")）；OpenCV 的 Bayer 命名与 GenICam/EMVA1288 互为对角反转，
          哨兵 MER-139-210U3C 的 BayerRG8 (R G / G B) 对应 cv2.COLOR_BayerBG2BGR；
          若特定机型实拍红蓝反色可切换为 cv2.COLOR_BayerRG2BGR；
-      2. 3 通道数组直接透传（与 PR #15 一致，不做多余 R/B 通道交换）；
-      3. 先完成 Bayer->BGR 再做软件 cv2.rotate(ROTATE_180)，避免翻转破坏 Bayer 阵列顺序。
+      2. 若传感器返回高位深 uint16，按相机固定位深右移 uint16_shift 归一化为 uint8，
+         避免逐帧按峰值缩放导致亮度突变；8-bit uint8 路径零额外开销；
+      3. 3 通道数组直接透传（与 PR #15 一致，不做多余 R/B 通道交换）；
+      4. 先完成 Bayer->BGR 再做软件 cv2.rotate(ROTATE_180)，避免翻转破坏 Bayer 阵列顺序。
     """
     if frame_np.dtype != np.uint8:
         if frame_np.dtype == np.uint16:
-            peak = int(frame_np.max()) if frame_np.size > 0 else 0
-            if peak > 4095:
-                frame_np = (frame_np >> 8).astype(np.uint8)
-            elif peak > 1023:
-                frame_np = (frame_np >> 4).astype(np.uint8)
-            elif peak > 255:
-                frame_np = (frame_np >> 2).astype(np.uint8)
-            else:
-                frame_np = frame_np.astype(np.uint8)
+            shift = max(0, int(uint16_shift))
+            frame_np = np.clip(frame_np >> shift, 0, 255).astype(np.uint8)
         else:
             frame_np = np.clip(frame_np, 0, 255).astype(np.uint8)
 
@@ -84,6 +80,7 @@ class GalaxyCameraDriver:
         self._device_manager = None
         self._cam = None
         self._bayer_cvt_code: int = cv2.COLOR_BayerBG2BGR
+        self._uint16_shift: int = 8
         self._lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_ts: float = 0.0
@@ -137,17 +134,46 @@ class GalaxyCameraDriver:
         self.set_gain(self.gain_db)
         self.set_white_balance(*self.wb_rgb)
         self._bayer_cvt_code = self._resolve_bayer_cvt_code()
+        self._uint16_shift = self._resolve_uint16_shift()
 
         self._cam.stream_on()
         return True
 
+    def _get_pixel_format_name(self) -> str:
+        """读取相机当前 PixelFormat 名称（大写），不可用时返回空串。"""
+        if self._cam is None:
+            return ""
+        try:
+            if not self._cam.PixelFormat.is_implemented():
+                return ""
+            raw_fmt = self._cam.PixelFormat.get()
+            if isinstance(raw_fmt, tuple) and len(raw_fmt) >= 2:
+                return str(raw_fmt[1]).upper()
+            return str(raw_fmt).upper()
+        except Exception:
+            return ""
+
+    def _resolve_uint16_shift(self) -> int:
+        """按相机固定像素位深确定 uint16 -> uint8 的恒定右移位数。"""
+        fmt_name = self._get_pixel_format_name()
+        if "10" in fmt_name:
+            return 2
+        if "12" in fmt_name:
+            return 4
+        if "14" in fmt_name:
+            return 6
+        return 8
+
     def _resolve_bayer_cvt_code(self) -> int:
-        """按大恒相机 PixelColorFilter 映射到 OpenCV Bayer->BGR 转换码。"""
+        """按大恒相机 PixelColorFilter / PixelFormat 映射到 OpenCV 转换码。"""
         default_code = cv2.COLOR_BayerBG2BGR
         if self._cam is None or self._gx is None:
             return default_code
         try:
             if not self._cam.PixelColorFilter.is_implemented():
+                # 黑白相机通常未实现 PixelColorFilter，按 PixelFormat 识别 Mono* 避免误去马赛克
+                if "MONO" in self._get_pixel_format_name():
+                    return cv2.COLOR_GRAY2BGR
                 return default_code
             entry = getattr(self._gx, "GxPixelColorFilterEntry", None)
             if entry is None:
@@ -216,6 +242,7 @@ class GalaxyCameraDriver:
                 raw_np,
                 rotate_180=self.rotate_180,
                 bayer_cvt_code=self._bayer_cvt_code,
+                uint16_shift=self._uint16_shift,
             )
 
             with self._lock:
