@@ -739,7 +739,13 @@ class AutoaimNode(Node):
         tgt_msg.armor_color = int(2 if self._self_color_id == 1 else 1)
         self._target_pub.publish(tgt_msg)
 
-    def _render_stop_monitor(self, frame: np.ndarray, detections, state_age_sec: float) -> None:
+    def _render_stop_monitor(
+        self,
+        frame: np.ndarray,
+        detections,
+        state_age_sec: float,
+        status_text: str = "",
+    ) -> None:
         """安全停机时刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
         if not self.monitor.enable:
             return
@@ -760,6 +766,7 @@ class AutoaimNode(Node):
             rejected=rejected,
             imu_age_ms=self._last_imu_age_sec * 1000.0,
             state_age_ms=state_age_sec * 1000.0,
+            status_text=status_text,
         )
 
     def _on_image(self, msg: Image) -> None:
@@ -805,6 +812,14 @@ class AutoaimNode(Node):
                 f"invalid image message: encoding={msg.encoding!r}, "
                 f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
             )
+            if self.monitor.enable:
+                placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
+                self._render_stop_monitor(
+                    placeholder,
+                    [],
+                    self._estimate_state_age_sec(image_stamp),
+                    status_text=f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})",
+                )
             return
         enemy_color_id = 2 if self._self_color_id == 1 else 1
 
