@@ -43,6 +43,7 @@ from sensor_msgs.msg import Image
 from rv_autoaim.ballistics.projectile_solver import ProjectileSolver
 from rv_autoaim.detectors.base_detector import ArmorDetection
 from rv_autoaim.detectors.yolo_detector import YoloArmorDetector
+from rv_autoaim.image_encoding import decode_image_to_bgr
 from rv_autoaim.monitor.web_monitor import WebDebugMonitor
 from rv_autoaim.pnp.pose_solver import ArmorPose3D, ArmorPoseSolver, slerp_quat, wrap_pi
 from rv_autoaim.solver.aim_and_fire_solver import TraditionalAimSolver, VisionCtrlDirective
@@ -783,7 +784,13 @@ class AutoaimNode(Node):
         tgt_msg.armor_color = int(2 if self._self_color_id == 1 else 1)
         self._target_pub.publish(tgt_msg)
 
-    def _render_stop_monitor(self, frame: np.ndarray, detections, state_age_sec: float) -> None:
+    def _render_stop_monitor(
+        self,
+        frame: np.ndarray,
+        detections,
+        state_age_sec: float,
+        status_text: str = "",
+    ) -> None:
         """安全停机时刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
         if not self.monitor.enable:
             return
@@ -804,6 +811,7 @@ class AutoaimNode(Node):
             rejected=rejected,
             imu_age_ms=self._last_imu_age_sec * 1000.0,
             state_age_ms=state_age_sec * 1000.0,
+            status_text=status_text,
         )
 
     def _direct_capture_loop(self) -> None:
@@ -833,7 +841,45 @@ class AutoaimNode(Node):
 
     def _on_image(self, msg: Image) -> None:
         image_stamp_sec = self._stamp_to_sec(msg.header.stamp)
-        frame = np.frombuffer(msg.data, dtype=np.uint8).reshape((msg.height, msg.width, 3))
+        frame = decode_image_to_bgr(
+            msg.data,
+            height=int(msg.height),
+            width=int(msg.width),
+            encoding=str(msg.encoding),
+            step=int(msg.step),
+        )
+        if frame is None:
+            # 解码失败视为本帧无有效视觉观测：推进跟踪器缺测计时、清零连续开火计数，
+            # 并主动发布安全停机指令，防止 Nano-B / 串口桥沿用历史锁定状态。
+            t0 = time.perf_counter()
+            dt = self._compute_frame_dt(image_stamp_sec, t0)
+            if self._tracker_type == "kalman_cv":
+                self.kf_cv.update(None, dt)
+            else:
+                self.ekf.update(
+                    None,
+                    None,
+                    dt,
+                    target_id=(int(self.ekf.target_id) if self.ekf.initialized else 3),
+                )
+            self.aim_solver.reset_fire_readiness()
+            _, _, hold_yaw, hold_pitch, _, _, gimbal_att_ok = self._read_gimbal_snapshot()
+            self._publish_safe_stop(
+                t0,
+                hold_yaw if gimbal_att_ok else 0.0,
+                hold_pitch if gimbal_att_ok else 0.0,
+                f"invalid image message: encoding={msg.encoding!r}, "
+                f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
+            )
+            if self.monitor.enable:
+                placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
+                self._render_stop_monitor(
+                    placeholder,
+                    [],
+                    self._estimate_state_age_sec(image_stamp_sec),
+                    status_text=f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})",
+                )
+            return
         self._process_frame(frame, image_stamp_sec)
 
     def _process_frame(self, frame: np.ndarray, image_stamp_sec: float) -> None:
