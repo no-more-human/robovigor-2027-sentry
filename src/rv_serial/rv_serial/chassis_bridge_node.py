@@ -26,7 +26,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from sensor_msgs.msg import JointState
 import serial
-from serial import SerialException
+from serial import SerialException, SerialTimeoutException
 from std_msgs.msg import UInt8
 from tf2_ros import TransformBroadcaster
 
@@ -55,6 +55,8 @@ class ChassisBridgeNode(Node):
         self.declare_parameter("reconnect_interval_sec", 0.5)
         self.declare_parameter("cmd_timeout_sec", 0.200)
         self.declare_parameter("rx_poll_hz", 500.0)
+        self.declare_parameter("write_timeout_sec", 0.03)
+        self.declare_parameter("max_consecutive_tx_timeouts", 5)
         self.declare_parameter("publish_odom_tf", False)
         self.declare_parameter("follow_gimbal_default", True)
         # 命令参考系，唯一事实来源（同时决定"要不要在桥接层转坐标"和"下位机的 follow_gimbal 位"）：
@@ -74,6 +76,10 @@ class ChassisBridgeNode(Node):
         self.reconnect_interval_sec = float(self.get_parameter("reconnect_interval_sec").value)
         self.cmd_timeout_sec = float(self.get_parameter("cmd_timeout_sec").value)
         self.rx_poll_hz = float(self.get_parameter("rx_poll_hz").value)
+        self.write_timeout_sec = max(0.005, float(self.get_parameter("write_timeout_sec").value))
+        self.max_consecutive_tx_timeouts = max(
+            1, int(self.get_parameter("max_consecutive_tx_timeouts").value)
+        )
         self.publish_odom_tf = bool(self.get_parameter("publish_odom_tf").value)
         self.follow_gimbal = 1 if bool(self.get_parameter("follow_gimbal_default").value) else 0
         cmd_frame = str(self.get_parameter("cmd_frame").value).strip().lower()
@@ -96,12 +102,17 @@ class ChassisBridgeNode(Node):
                 "自转默认开启，但命令参考系不是 base：行进方向会随底盘旋转变成螺旋！"
                 "请把 cmd_frame 设为 base（需要下位机支持 follow_gimbal=0）")
 
-        self._lock = threading.Lock()
+        # 拆分为独立发送/连接锁与协议解析锁：
+        # - _tx_lock 仅保护开关串口与 _send_chassis_cmd，避免阻塞读串口期间阻塞发送；
+        # - _parser_lock 专用于互斥 _unpacker.reset() 与 feed()，不阻塞 TX 写入。
+        self._tx_lock = threading.Lock()
+        self._parser_lock = threading.Lock()
         self._serial: serial.Serial | None = None
         self._serial_ready = False
         self._shutting_down = False
         self._unpacker = FrameUnpacker()
         self._tx_seq = 0
+        self._tx_timeout_count = 0
         # 自转默认开启：上电即按 spin_gear_default 转，行为树可随时覆盖
         self._spin_gear = int(self.get_parameter("spin_gear_default").value) & 0xFF
         self._last_cmd_mono = 0.0
@@ -130,8 +141,11 @@ class ChassisBridgeNode(Node):
 
         self._connect_serial()
         self.create_timer(self.reconnect_interval_sec, self._on_reconnect, callback_group=self._cb_group)
-        self.create_timer(1.0 / max(self.rx_poll_hz, 50.0), self._on_rx_poll, callback_group=self._cb_group)
         self.create_timer(0.020, self._on_watchdog, callback_group=self._cb_group)
+        self._rx_thread = threading.Thread(
+            target=self._rx_loop, name="chassis_serial_rx", daemon=True
+        )
+        self._rx_thread.start()
 
         self.get_logger().info(
             f"ChassisBridgeNode started: port={self.serial_port_path}, baud={self.baud_rate}"
@@ -140,19 +154,24 @@ class ChassisBridgeNode(Node):
     def _connect_serial(self) -> bool:
         if self._shutting_down:
             return False
-        with self._lock:
+        with self._tx_lock:
             if self._serial is not None and self._serial.is_open:
                 self._serial_ready = True
                 return True
             try:
-                self._serial = serial.Serial(
+                ser = serial.Serial(
                     port=self.serial_port_path,
                     baudrate=self.baud_rate,
-                    timeout=0.0,
-                    write_timeout=0.005,
+                    timeout=0.02,
+                    write_timeout=self.write_timeout_sec,
                 )
+                with self._parser_lock:
+                    self._unpacker.reset()
+                self._serial = ser
                 self._serial_ready = True
-                self._unpacker.reset()
+                self._tx_timeout_count = 0
+                # 重连后清除急停已发标志，确保断线期间被丢弃的超时急停包能被看门狗补发
+                self._watchdog_stopped = False
                 self.get_logger().info(f"Connected to chassis serial: {self.serial_port_path}")
                 return True
             except Exception as exc:
@@ -164,9 +183,31 @@ class ChassisBridgeNode(Node):
                     self._last_warn_time = now
                 return False
 
+    def _close_serial(self, expected: serial.Serial | None = None) -> None:
+        with self._tx_lock:
+            if expected is not None and self._serial is not expected:
+                return
+            ser = self._serial
+            self._serial = None
+            self._serial_ready = False
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+
     def _on_reconnect(self) -> None:
-        if not self._serial_ready and not self._shutting_down:
+        if self._shutting_down:
+            return
+        if not self._serial_ready:
             self._connect_serial()
+        with self._tx_lock:
+            if not self._shutting_down and not self._rx_thread.is_alive():
+                self.get_logger().error("Chassis RX thread unexpectedly exited, restarting")
+                self._rx_thread = threading.Thread(
+                    target=self._rx_loop, name="chassis_serial_rx", daemon=True
+                )
+                self._rx_thread.start()
 
     def _on_spin_gear(self, msg: UInt8) -> None:
         self._spin_gear = int(msg.data) & 0xFF
@@ -197,8 +238,8 @@ class ChassisBridgeNode(Node):
     def _send_chassis_cmd(self, vx: float, vy: float, wz: float, spin_gear: int) -> None:
         if not self._serial_ready:
             return
-        with self._lock:
-            if self._serial is None:
+        with self._tx_lock:
+            if not self._serial_ready or self._serial is None:
                 return
             seq = self._tx_seq
             self._tx_seq = (self._tx_seq + 1) & 0xFF
@@ -212,6 +253,25 @@ class ChassisBridgeNode(Node):
             pkt = pack_frame(CMD_ID_CHASSIS_CMD, payload, seq)
             try:
                 self._serial.write(pkt)
+                self._tx_timeout_count = 0
+            except SerialTimeoutException as exc:
+                self._tx_timeout_count += 1
+                if self._tx_timeout_count < self.max_consecutive_tx_timeouts:
+                    self.get_logger().warn(
+                        f"Chassis TX write timeout ({self._tx_timeout_count}/"
+                        f"{self.max_consecutive_tx_timeouts}): {exc}"
+                    )
+                    return
+                self.get_logger().error(
+                    f"Chassis TX timed out {self._tx_timeout_count} times consecutively, closing port: {exc}"
+                )
+                try:
+                    self._serial.close()
+                except Exception:
+                    pass
+                self._serial = None
+                self._serial_ready = False
+                self._tx_timeout_count = 0
             except (SerialException, OSError) as exc:
                 self.get_logger().error(f"Chassis TX error, closing port: {exc}")
                 try:
@@ -220,44 +280,51 @@ class ChassisBridgeNode(Node):
                     pass
                 self._serial = None
                 self._serial_ready = False
+                self._tx_timeout_count = 0
 
-    def _on_rx_poll(self) -> None:
-        if not self._serial_ready or self._shutting_down:
-            return
-        chunk = b""
-        with self._lock:
-            if self._serial is None:
-                return
+    def _rx_loop(self) -> None:
+        while not self._shutting_down:
+            ser = self._serial
+            if not self._serial_ready or ser is None:
+                time.sleep(0.05)
+                continue
             try:
-                waiting = self._serial.in_waiting
-                if waiting > 0:
-                    chunk = self._serial.read(min(waiting, 1024))
-            except (SerialException, OSError) as exc:
+                # 阻塞等待至少 1 字节，有数据时顺带读出缓冲区剩余字节（不持 _tx_lock）
+                first = ser.read(1)
+                if not first:
+                    continue
+                waiting = ser.in_waiting
+                chunk = first + (ser.read(min(waiting, 1024)) if waiting > 0 else b"")
+            except (SerialException, OSError, TypeError) as exc:
+                if self._shutting_down:
+                    break
                 self.get_logger().error(f"Chassis RX error, reconnecting: {exc}")
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-                self._serial = None
-                self._serial_ready = False
-                return
+                self._close_serial(expected=ser)
+                continue
 
-        if not chunk:
-            return
+            if self._shutting_down:
+                break
 
-        for frame in self._unpacker.feed(chunk):
-            if frame.cmd_id == CMD_ID_CHASSIS_ODOM:
-                try:
-                    odom_p = ChassisOdomPayload.from_bytes(frame.payload)
-                    self._publish_odom_and_joint(odom_p)
-                except ValueError as exc:
-                    self.get_logger().warn(f"Invalid 0x0102 length: {exc}")
-            elif frame.cmd_id == CMD_ID_REFEREE_STATE:
-                try:
-                    ref_p = RefereeStatePayload.from_bytes(frame.payload)
-                    self._publish_referee(ref_p)
-                except ValueError as exc:
-                    self.get_logger().warn(f"Invalid 0x0103 length: {exc}")
+            try:
+                with self._parser_lock:
+                    frames = list(self._unpacker.feed(chunk))
+                for frame in frames:
+                    if frame.cmd_id == CMD_ID_CHASSIS_ODOM:
+                        try:
+                            odom_p = ChassisOdomPayload.from_bytes(frame.payload)
+                            self._publish_odom_and_joint(odom_p)
+                        except ValueError as exc:
+                            self.get_logger().warn(f"Invalid 0x0102 length: {exc}")
+                    elif frame.cmd_id == CMD_ID_REFEREE_STATE:
+                        try:
+                            ref_p = RefereeStatePayload.from_bytes(frame.payload)
+                            self._publish_referee(ref_p)
+                        except ValueError as exc:
+                            self.get_logger().warn(f"Invalid 0x0103 length: {exc}")
+            except Exception as exc:
+                if self._shutting_down:
+                    break
+                self.get_logger().error(f"Chassis RX parse/publish error: {exc}")
 
     def _publish_odom_and_joint(self, p: ChassisOdomPayload) -> None:
         now_stamp = self.get_clock().now().to_msg()
@@ -334,20 +401,16 @@ class ChassisBridgeNode(Node):
 
     def destroy_node(self) -> bool:
         self._shutting_down = True
-        with self._lock:
-            if self._serial is not None:
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-                self._serial = None
+        self._close_serial()
+        if self._rx_thread.is_alive():
+            self._rx_thread.join(timeout=0.5)
         return super().destroy_node()
 
 
 def main(args=None) -> None:
     rclpy.init(args=args)
     node = ChassisBridgeNode()
-    executor = MultiThreadedExecutor()
+    executor = MultiThreadedExecutor(num_threads=2)
     executor.add_node(node)
     try:
         executor.spin()
