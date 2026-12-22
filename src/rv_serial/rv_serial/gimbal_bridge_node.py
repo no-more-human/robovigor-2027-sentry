@@ -248,12 +248,12 @@ class GimbalBridgeNode(Node):
         )
 
     def _on_watchdog_timer(self) -> None:
-        if self._shutting_down or self._last_cmd_mono <= 0.0:
+        last_cmd_mono = self._last_cmd_mono
+        if self._shutting_down or last_cmd_mono <= 0.0:
             return
-        age = time.monotonic() - self._last_cmd_mono
+        age = time.monotonic() - last_cmd_mono
         if age > self.cmd_timeout_sec and not self._timeout_zero_sent:
-            self._timeout_zero_sent = True
-            self._send_cmd_packet(
+            sent = self._send_cmd_packet(
                 mode=GimbalCmd.MODE_HOLD_OR_SCAN,
                 yaw_rad=0.0,
                 pitch_rad=0.0,
@@ -262,6 +262,8 @@ class GimbalBridgeNode(Node):
                 fire=GimbalCmd.FIRE_OFF,
                 target_id=0,
             )
+            if sent and self._last_cmd_mono == last_cmd_mono:
+                self._timeout_zero_sent = True
 
     def _send_cmd_packet(
         self,
@@ -272,12 +274,12 @@ class GimbalBridgeNode(Node):
         pitch_vel: float,
         fire: int,
         target_id: int,
-    ) -> None:
+    ) -> bool:
         if not self._serial_ready:
-            return
+            return False
         with self._tx_lock:
             if not self._serial_ready or self._serial is None:
-                return
+                return False
             seq = self._tx_seq
             self._tx_seq = (self._tx_seq + 1) & 0xFF
             if self.legacy_9byte_tx:
@@ -296,8 +298,11 @@ class GimbalBridgeNode(Node):
                 ).to_bytes()
                 pkt = pack_frame(CMD_ID_GIMBAL_CMD, payload, seq)
             try:
-                self._serial.write(pkt)
+                written = self._serial.write(pkt)
+                if written != len(pkt):
+                    raise SerialTimeoutException(f"Partial gimbal TX write: {written}/{len(pkt)} bytes")
                 self._tx_timeout_count = 0
+                return True
             except SerialTimeoutException as exc:
                 self._tx_timeout_count += 1
                 if self._tx_timeout_count < self.max_consecutive_tx_timeouts:
@@ -305,7 +310,7 @@ class GimbalBridgeNode(Node):
                         f"Gimbal TX write timeout ({self._tx_timeout_count}/"
                         f"{self.max_consecutive_tx_timeouts}): {exc}"
                     )
-                    return
+                    return False
                 self.get_logger().error(
                     f"Gimbal TX timed out {self._tx_timeout_count} times consecutively, closing port: {exc}"
                 )
@@ -316,6 +321,7 @@ class GimbalBridgeNode(Node):
                 self._serial = None
                 self._serial_ready = False
                 self._tx_timeout_count = 0
+                return False
             except (SerialException, OSError) as exc:
                 self.get_logger().error(f"Gimbal TX error, closing port: {exc}")
                 try:
@@ -325,6 +331,7 @@ class GimbalBridgeNode(Node):
                 self._serial = None
                 self._serial_ready = False
                 self._tx_timeout_count = 0
+                return False
 
     def destroy_node(self) -> bool:
         self._shutting_down = True
