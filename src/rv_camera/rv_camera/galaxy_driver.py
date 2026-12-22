@@ -80,7 +80,7 @@ class GalaxyCameraDriver:
         self._device_manager = None
         self._cam = None
         self._bayer_cvt_code: int = cv2.COLOR_BayerBG2BGR
-        self._uint16_shift: int = 8
+        self._uint16_shift: Optional[int] = None
         self._lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_ts: float = 0.0
@@ -153,8 +153,8 @@ class GalaxyCameraDriver:
         except Exception:
             return ""
 
-    def _resolve_uint16_shift(self) -> int:
-        """按相机固定像素位深确定 uint16 -> uint8 的恒定右移位数。"""
+    def _resolve_uint16_shift(self) -> Optional[int]:
+        """按相机固定像素位深确定 uint16 -> uint8 的恒定右移位数；无法识别时返回 None 以回退 SDK 转换。"""
         fmt_name = self._get_pixel_format_name()
         if "10" in fmt_name:
             return 2
@@ -162,7 +162,9 @@ class GalaxyCameraDriver:
             return 4
         if "14" in fmt_name:
             return 6
-        return 8
+        if "16" in fmt_name:
+            return 8
+        return None
 
     def _resolve_bayer_cvt_code(self) -> int:
         """按大恒相机 PixelColorFilter / PixelFormat 映射到 OpenCV 转换码。"""
@@ -238,11 +240,20 @@ class GalaxyCameraDriver:
             if raw_np is None:
                 continue
 
+            if raw_np.dtype != np.uint8 and self._uint16_shift is None:
+                # 无法识别高位深位宽时回退至 SDK 转换，避免盲目位移导致亮度范围错误
+                rgb_image = raw.convert("RGB")
+                if rgb_image is None:
+                    continue
+                raw_np = rgb_image.get_numpy_array()
+                if raw_np is None:
+                    continue
+
             bgr_frame = postprocess_galaxy_frame(
                 raw_np,
                 rotate_180=self.rotate_180,
                 bayer_cvt_code=self._bayer_cvt_code,
-                uint16_shift=self._uint16_shift,
+                uint16_shift=self._uint16_shift if self._uint16_shift is not None else 8,
             )
 
             with self._lock:

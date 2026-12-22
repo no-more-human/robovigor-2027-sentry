@@ -225,35 +225,40 @@ class GimbalBridgeNode(Node):
     def _on_gimbal_cmd(self, msg: GimbalCmd) -> None:
         if not (math.isfinite(msg.yaw_target_rad) and math.isfinite(msg.pitch_target_rad)):
             return
-        self._last_cmd_mono = time.monotonic()
-        self._timeout_zero_sent = False
-
-        # 严格保持右手系唯一标准：不取反、不重复施加死区！
-        self._send_cmd_packet(
-            mode=int(msg.mode),
-            yaw_rad=float(msg.yaw_target_rad),
-            pitch_rad=float(msg.pitch_target_rad),
-            yaw_vel=float(msg.yaw_vel_ff_rad_s),
-            pitch_vel=float(msg.pitch_vel_ff_rad_s),
-            fire=int(msg.fire),
-            target_id=int(msg.target_id),
-        )
+        with self._tx_lock:
+            self._last_cmd_mono = time.monotonic()
+            self._timeout_zero_sent = False
+            # 严格保持右手系唯一标准：不取反、不重复施加死区！
+            self._send_cmd_packet_locked(
+                mode=int(msg.mode),
+                yaw_rad=float(msg.yaw_target_rad),
+                pitch_rad=float(msg.pitch_target_rad),
+                yaw_vel=float(msg.yaw_vel_ff_rad_s),
+                pitch_vel=float(msg.pitch_vel_ff_rad_s),
+                fire=int(msg.fire),
+                target_id=int(msg.target_id),
+            )
 
     def _on_watchdog_timer(self) -> None:
-        if self._shutting_down or self._last_cmd_mono <= 0.0:
+        if self._shutting_down:
             return
-        age = time.monotonic() - self._last_cmd_mono
-        if age > self.cmd_timeout_sec and not self._timeout_zero_sent:
-            self._timeout_zero_sent = True
-            self._send_cmd_packet(
-                mode=GimbalCmd.MODE_HOLD_OR_SCAN,
-                yaw_rad=0.0,
-                pitch_rad=0.0,
-                yaw_vel=0.0,
-                pitch_vel=0.0,
-                fire=GimbalCmd.FIRE_OFF,
-                target_id=0,
-            )
+        with self._tx_lock:
+            if self._shutting_down or self._last_cmd_mono <= 0.0:
+                return
+            if not self._serial_ready or self._serial is None:
+                return
+            age = time.monotonic() - self._last_cmd_mono
+            if age > self.cmd_timeout_sec and not self._timeout_zero_sent:
+                if self._send_cmd_packet_locked(
+                    mode=GimbalCmd.MODE_HOLD_OR_SCAN,
+                    yaw_rad=0.0,
+                    pitch_rad=0.0,
+                    yaw_vel=0.0,
+                    pitch_vel=0.0,
+                    fire=GimbalCmd.FIRE_OFF,
+                    target_id=0,
+                ):
+                    self._timeout_zero_sent = True
 
     def _send_cmd_packet(
         self,
@@ -264,39 +269,59 @@ class GimbalBridgeNode(Node):
         pitch_vel: float,
         fire: int,
         target_id: int,
-    ) -> None:
-        if not self._serial_ready:
-            return
+    ) -> bool:
         with self._tx_lock:
-            if not self._serial_ready or self._serial is None:
-                return
-            seq = self._tx_seq
-            self._tx_seq = (self._tx_seq + 1) & 0xFF
-            if self.legacy_9byte_tx:
-                pkt = pack_legacy_autoaim_0401(
-                    math.degrees(yaw_rad), math.degrees(pitch_rad), fire, seq
-                )
-            else:
-                payload = GimbalCmdPayload(
-                    mode=mode,
-                    yaw_target_rad=yaw_rad,
-                    pitch_target_rad=pitch_rad,
-                    yaw_vel_ff_rad_s=yaw_vel,
-                    pitch_vel_ff_rad_s=pitch_vel,
-                    fire=fire,
-                    target_id=target_id,
-                ).to_bytes()
-                pkt = pack_frame(CMD_ID_GIMBAL_CMD, payload, seq)
+            return self._send_cmd_packet_locked(
+                mode=mode,
+                yaw_rad=yaw_rad,
+                pitch_rad=pitch_rad,
+                yaw_vel=yaw_vel,
+                pitch_vel=pitch_vel,
+                fire=fire,
+                target_id=target_id,
+            )
+
+    def _send_cmd_packet_locked(
+        self,
+        mode: int,
+        yaw_rad: float,
+        pitch_rad: float,
+        yaw_vel: float,
+        pitch_vel: float,
+        fire: int,
+        target_id: int,
+    ) -> bool:
+        if not self._serial_ready or self._serial is None:
+            return False
+        seq = self._tx_seq
+        self._tx_seq = (self._tx_seq + 1) & 0xFF
+        if self.legacy_9byte_tx:
+            pkt = pack_legacy_autoaim_0401(
+                math.degrees(yaw_rad), math.degrees(pitch_rad), fire, seq
+            )
+        else:
+            payload = GimbalCmdPayload(
+                mode=mode,
+                yaw_target_rad=yaw_rad,
+                pitch_target_rad=pitch_rad,
+                yaw_vel_ff_rad_s=yaw_vel,
+                pitch_vel_ff_rad_s=pitch_vel,
+                fire=fire,
+                target_id=target_id,
+            ).to_bytes()
+            pkt = pack_frame(CMD_ID_GIMBAL_CMD, payload, seq)
+        try:
+            self._serial.write(pkt)
+            return True
+        except (SerialException, OSError) as exc:
+            self.get_logger().error(f"Gimbal TX error, closing port: {exc}")
             try:
-                self._serial.write(pkt)
-            except (SerialException, OSError) as exc:
-                self.get_logger().error(f"Gimbal TX error, closing port: {exc}")
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-                self._serial = None
-                self._serial_ready = False
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+            self._serial_ready = False
+            return False
 
     def destroy_node(self) -> bool:
         self._shutting_down = True
