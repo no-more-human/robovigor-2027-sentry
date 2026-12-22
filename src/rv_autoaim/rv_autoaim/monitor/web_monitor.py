@@ -11,8 +11,14 @@
     - 黄色圆圈：EKF 估计的敌车旋转中心逆投影像素点
     - 红色实心靶心：含空气阻力与飞行时间超前预测的最终弹道瞄准点
     - 左上角遥测 HUD：FPS、推理耗时、测距、小陀螺转速 omega、实测弹速与开火状态
+
+性能设计：
+  - 无浏览器客户端连接时零开销短路（不缩放、不绘图、不编码）
+  - 推流帧率限频（默认 15 fps），避免高帧率自瞄主循环空转编码
+  - 独立后台线程完成缩放（默认 640x512）、HUD 绘制与 JPEG 编码，单槽覆写不阻塞主线程
 ================================================================================
 """
+from dataclasses import dataclass
 import threading
 import time
 from typing import Iterable, Optional, Tuple
@@ -23,8 +29,28 @@ import numpy as np
 from rv_autoaim.detectors.base_detector import ArmorDetection
 
 
+@dataclass
+class _RenderTask:
+    bgr_frame: np.ndarray
+    detections: Tuple[ArmorDetection, ...]
+    center_px: Optional[Tuple[float, float]]
+    aim_px: Optional[Tuple[float, float]]
+    distance_m: float
+    omega_rad_s: float
+    bullet_speed_mps: float
+    fire: int
+    fps: float
+    tracker_sigma_m: float
+    yaw_sigma_rad: float
+    nis: float
+    rejected: int
+    imu_age_ms: float
+    state_age_ms: float
+    status_text: str
+
+
 class WebDebugMonitor:
-    """线程安全的轻量级 Flask MJPEG 自瞄调试画面服务器。"""
+    """线程安全的轻量级异步 Flask MJPEG 自瞄调试画面服务器。"""
 
     def __init__(
         self,
@@ -32,23 +58,104 @@ class WebDebugMonitor:
         host: str = "0.0.0.0",
         port: int = 5000,
         jpeg_quality: int = 75,
+        stream_width: int = 640,
+        stream_height: int = 512,
+        max_fps: float = 15.0,
     ) -> None:
         self.enable = bool(enable)
         self.host = str(host)
         self.port = int(port)
         self.jpeg_quality = int(max(15, min(jpeg_quality, 95)))
+        self.stream_width = int(max(0, stream_width))
+        self.stream_height = int(max(0, stream_height))
+        self.max_fps = float(max(0.0, max_fps))
+        self._min_push_interval = (1.0 / self.max_fps) if self.max_fps > 0.0 else 0.0
 
-        self._lock = threading.Lock()
+        self._client_lock = threading.Lock()
+        self._active_clients = 0
+        self._last_push_mono = 0.0
+
+        self._slot_cond = threading.Condition()
+        self._pending_task: Optional[_RenderTask] = None
+
+        self._jpeg_cond = threading.Condition()
         self._latest_jpeg: Optional[bytes] = None
+        self._jpeg_seq = 0
+
+        self._stop_event = threading.Event()
         self._app = None
-        self._thread: Optional[threading.Thread] = None
+        self._server_thread: Optional[threading.Thread] = None
+        self._worker_thread: Optional[threading.Thread] = None
 
         if self.enable:
             self._init_flask()
 
+    def get_stream_config(self) -> dict:
+        """线程安全地读取当前推流分辨率、帧率与画质配置。"""
+        with self._client_lock:
+            return {
+                "stream_width": self.stream_width,
+                "stream_height": self.stream_height,
+                "max_fps": self.max_fps,
+                "jpeg_quality": self.jpeg_quality,
+                "active_clients": self._active_clients,
+            }
+
+    def update_stream_config(
+        self,
+        stream_width: Optional[int] = None,
+        stream_height: Optional[int] = None,
+        max_fps: Optional[float] = None,
+        jpeg_quality: Optional[int] = None,
+    ) -> dict:
+        """运行时实时更新推流参数（免重启节点，下一帧即生效）。"""
+        with self._client_lock:
+            if stream_width is not None:
+                w = int(stream_width)
+                self.stream_width = 0 if w <= 0 else int(max(160, min(w, 4096)))
+            if stream_height is not None:
+                h = int(stream_height)
+                self.stream_height = 0 if h <= 0 else int(max(120, min(h, 4096)))
+            if max_fps is not None:
+                fps = float(max_fps)
+                self.max_fps = 0.0 if fps <= 0.0 else float(max(1.0, min(fps, 60.0)))
+                self._min_push_interval = (1.0 / self.max_fps) if self.max_fps > 0.0 else 0.0
+                self._last_push_mono = 0.0
+            if jpeg_quality is not None:
+                self.jpeg_quality = int(max(15, min(int(jpeg_quality), 95)))
+            return {
+                "stream_width": self.stream_width,
+                "stream_height": self.stream_height,
+                "max_fps": self.max_fps,
+                "jpeg_quality": self.jpeg_quality,
+                "active_clients": self._active_clients,
+            }
+
+    @property
+    def active_clients(self) -> int:
+        with self._client_lock:
+            return self._active_clients
+
+    @property
+    def has_clients(self) -> bool:
+        return self.enable and self.active_clients > 0
+
+    def should_push(self, now_mono: Optional[float] = None) -> bool:
+        """快速判断当前帧是否需要投递给网页监控（无客户端或未到限频间隔时直接短路）。"""
+        if not self.enable:
+            return False
+        with self._client_lock:
+            if self._active_clients <= 0:
+                return False
+            if self._min_push_interval > 0.0:
+                now = time.perf_counter() if now_mono is None else float(now_mono)
+                if self._last_push_mono > 0.0 and (now - self._last_push_mono) < self._min_push_interval:
+                    return False
+        return True
+
     def _init_flask(self) -> None:
         try:
-            from flask import Flask, Response, render_template_string
+            from flask import Flask, Response, jsonify, render_template_string, request
         except ImportError:
             self.enable = False
             return
@@ -65,16 +172,104 @@ class WebDebugMonitor:
               <title>RoboVigor 2027 Autoaim Live HUD</title>
               <style>
                 body { background: #111318; color: #e2e8f0; font-family: monospace; margin: 16px; }
-                img { max-width: 96vw; border: 2px solid #2d3748; border-radius: 6px; }
+                h3 { margin: 0 0 10px 0; }
+                .toolbar {
+                  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+                  margin-bottom: 12px; padding: 8px 10px;
+                  background: #1a202c; border: 1px solid #2d3748; border-radius: 6px;
+                }
+                .group { display: flex; align-items: center; gap: 4px; margin-right: 8px; }
+                .label { color: #94a3b8; font-size: 12px; margin-right: 2px; }
+                button {
+                  background: #2d3748; color: #e2e8f0; border: 1px solid #4a5568;
+                  border-radius: 4px; padding: 4px 8px; font-family: monospace;
+                  font-size: 12px; cursor: pointer;
+                }
+                button:hover { background: #3b475c; }
+                button.active { background: #2563eb; border-color: #60a5fa; color: #ffffff; }
+                .status { color: #68d391; font-size: 12px; margin-left: auto; }
+                img { max-width: 96vw; border: 2px solid #2d3748; border-radius: 6px; display: block; }
               </style>
             </head>
             <body>
               <h3>RoboVigor 2027 Sentry [Nano-A 192.168.10.1] — Traditional Autoaim HUD</h3>
+              <div class="toolbar">
+                <div class="group">
+                  <span class="label">分辨率:</span>
+                  <button data-res="640x512" onclick="setCfg({stream_width:640,stream_height:512})">640x512</button>
+                  <button data-res="0x0" onclick="setCfg({stream_width:0,stream_height:0})">原图</button>
+                </div>
+                <div class="group">
+                  <span class="label">帧率:</span>
+                  <button data-fps="10" onclick="setCfg({max_fps:10})">10fps</button>
+                  <button data-fps="15" onclick="setCfg({max_fps:15})">15fps</button>
+                  <button data-fps="20" onclick="setCfg({max_fps:20})">20fps</button>
+                  <button data-fps="30" onclick="setCfg({max_fps:30})">30fps</button>
+                </div>
+                <div class="group">
+                  <span class="label">画质:</span>
+                  <button data-q="60" onclick="setCfg({jpeg_quality:60})">Q60</button>
+                  <button data-q="75" onclick="setCfg({jpeg_quality:75})">Q75</button>
+                  <button data-q="90" onclick="setCfg({jpeg_quality:90})">Q90</button>
+                </div>
+                <span class="status" id="cfgStatus">加载中...</span>
+              </div>
               <img src="/video_feed" alt="Live MJPEG Stream"/>
+              <script>
+                function renderState(cfg) {
+                  const resKey = cfg.stream_width + "x" + cfg.stream_height;
+                  document.querySelectorAll("button[data-res]").forEach(b => {
+                    b.classList.toggle("active", b.dataset.res === resKey);
+                  });
+                  document.querySelectorAll("button[data-fps]").forEach(b => {
+                    b.classList.toggle("active", Number(b.dataset.fps) === Math.round(cfg.max_fps));
+                  });
+                  document.querySelectorAll("button[data-q]").forEach(b => {
+                    b.classList.toggle("active", Number(b.dataset.q) === Number(cfg.jpeg_quality));
+                  });
+                  const resText = (cfg.stream_width === 0 && cfg.stream_height === 0)
+                    ? "原图" : (cfg.stream_width + "x" + cfg.stream_height);
+                  document.getElementById("cfgStatus").textContent =
+                    "当前: " + resText + " | " + cfg.max_fps + "fps | Q" + cfg.jpeg_quality;
+                }
+                async function refreshCfg() {
+                  try {
+                    const r = await fetch("/api/config");
+                    if (r.ok) renderState(await r.json());
+                  } catch (e) {}
+                }
+                async function setCfg(patch) {
+                  try {
+                    const r = await fetch("/api/config", {
+                      method: "POST",
+                      headers: {"Content-Type": "application/json"},
+                      body: JSON.stringify(patch)
+                    });
+                    if (r.ok) renderState(await r.json());
+                  } catch (e) {}
+                }
+                refreshCfg();
+              </script>
             </body>
             </html>
             """
             return render_template_string(html)
+
+        @app.route("/api/config", methods=["GET", "POST"])
+        def api_config():
+            if request.method == "POST":
+                data = request.get_json(silent=True) or {}
+                try:
+                    cfg = self.update_stream_config(
+                        stream_width=data.get("stream_width"),
+                        stream_height=data.get("stream_height"),
+                        max_fps=data.get("max_fps"),
+                        jpeg_quality=data.get("jpeg_quality"),
+                    )
+                except (TypeError, ValueError):
+                    return jsonify({"error": "invalid config parameters"}), 400
+                return jsonify(cfg)
+            return jsonify(self.get_stream_config())
 
         @app.route("/video_feed")
         def video_feed():
@@ -88,24 +283,195 @@ class WebDebugMonitor:
     def start(self) -> None:
         if not self.enable or self._app is None:
             return
-        if self._thread is None or not self._thread.is_alive():
-            self._thread = threading.Thread(
+        self._stop_event.clear()
+        if self._worker_thread is None or not self._worker_thread.is_alive():
+            self._worker_thread = threading.Thread(
+                target=self._encode_loop,
+                name="web_monitor_encoder",
+                daemon=True,
+            )
+            self._worker_thread.start()
+        if self._server_thread is None or not self._server_thread.is_alive():
+            self._server_thread = threading.Thread(
                 target=lambda: self._app.run(
                     host=self.host, port=self.port, threaded=True, debug=False, use_reloader=False
                 ),
+                name="web_monitor_http",
                 daemon=True,
             )
-            self._thread.start()
+            self._server_thread.start()
+
+    def stop(self) -> None:
+        """优雅停止后台编码线程并唤醒阻塞中的流式客户端。"""
+        self._stop_event.set()
+        with self._slot_cond:
+            self._pending_task = None
+            self._slot_cond.notify_all()
+        with self._jpeg_cond:
+            self._jpeg_cond.notify_all()
+        if self._worker_thread is not None and self._worker_thread.is_alive():
+            self._worker_thread.join(timeout=0.5)
 
     def _stream_generator(self):
-        while True:
-            with self._lock:
-                jpg = self._latest_jpeg
-            if jpg is None:
-                time.sleep(0.02)
+        with self._client_lock:
+            self._active_clients += 1
+        last_seq = -1
+        try:
+            while not self._stop_event.is_set():
+                with self._jpeg_cond:
+                    if self._latest_jpeg is None or self._jpeg_seq == last_seq:
+                        self._jpeg_cond.wait(timeout=0.2)
+                    if self._stop_event.is_set():
+                        break
+                    if self._latest_jpeg is None or self._jpeg_seq == last_seq:
+                        continue
+                    jpg = self._latest_jpeg
+                    last_seq = self._jpeg_seq
+                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+        finally:
+            with self._client_lock:
+                self._active_clients = max(0, self._active_clients - 1)
+
+    @staticmethod
+    def _compute_target_size(
+        src_w: int, src_h: int, target_w: int, target_h: int
+    ) -> Tuple[int, int]:
+        if src_w <= 0 or src_h <= 0:
+            return src_w, src_h
+        if target_w > 0 and target_h > 0:
+            return target_w, target_h
+        if target_w > 0:
+            dst_h = max(1, int(round(src_h * (target_w / float(src_w)))))
+            return target_w, dst_h
+        if target_h > 0:
+            dst_w = max(1, int(round(src_w * (target_h / float(src_h)))))
+            return dst_w, target_h
+        return src_w, src_h
+
+    def _render_and_encode(self, task: _RenderTask) -> Optional[bytes]:
+        with self._client_lock:
+            target_w = self.stream_width
+            target_h = self.stream_height
+            jpeg_quality = self.jpeg_quality
+
+        src_h, src_w = task.bgr_frame.shape[:2]
+        dst_w, dst_h = self._compute_target_size(src_w, src_h, target_w, target_h)
+
+        if (dst_w, dst_h) != (src_w, src_h) and dst_w > 0 and dst_h > 0:
+            vis = cv2.resize(task.bgr_frame, (dst_w, dst_h), interpolation=cv2.INTER_LINEAR)
+            scale_x = dst_w / float(src_w)
+            scale_y = dst_h / float(src_h)
+        else:
+            vis = task.bgr_frame.copy()
+            scale_x = 1.0
+            scale_y = 1.0
+
+        h, w = vis.shape[:2]
+        compact_hud = w <= 800
+        cross_size = 16 if compact_hud else 24
+        poly_thickness = 1 if compact_hud else 2
+        det_font_scale = 0.45 if compact_hud else 0.55
+        det_thickness = 1 if compact_hud else 2
+        marker_radius = 5 if compact_hud else 6
+        aim_radius = 5 if compact_hud else 7
+        hud_font_scale = 0.48 if compact_hud else 0.70
+        hud_thickness = 1 if compact_hud else 2
+        hud_x = 10 if compact_hud else 14
+        hud_y0 = 22 if compact_hud else 30
+        hud_step = 20 if compact_hud else 28
+
+        # 画面光学中心十字准星
+        cv2.drawMarker(vis, (w // 2, h // 2), (160, 160, 160), cv2.MARKER_CROSS, cross_size, 1)
+
+        # 绘制装甲板四角多边形 [TL, TR, BR, BL]
+        for det in task.detections:
+            corners = det.corners_px.astype(np.float64, copy=True)
+            corners[:, 0] *= scale_x
+            corners[:, 1] *= scale_y
+            pts = np.rint(corners).astype(np.int32).reshape((-1, 1, 2))
+            cv2.polylines(vis, [pts], isClosed=True, color=(0, 255, 80), thickness=poly_thickness)
+            tl = (int(pts[0, 0, 0]), int(pts[0, 0, 1]))
+            cv2.putText(
+                vis,
+                f"ID:{det.robot_id} {det.confidence:.2f}",
+                (tl[0], max(14, tl[1] - 5)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                det_font_scale,
+                (0, 255, 80),
+                det_thickness,
+            )
+
+        if task.center_px is not None:
+            cx = task.center_px[0] * scale_x
+            cy = task.center_px[1] * scale_y
+            if 0.0 <= cx < w and 0.0 <= cy < h:
+                cv2.circle(vis, (int(round(cx)), int(round(cy))), marker_radius, (0, 220, 255), 2)
+
+        if task.aim_px is not None:
+            ax = task.aim_px[0] * scale_x
+            ay = task.aim_px[1] * scale_y
+            if 0.0 <= ax < w and 0.0 <= ay < h:
+                color = (0, 0, 255) if task.fire else (255, 120, 0)
+                cv2.circle(vis, (int(round(ax)), int(round(ay))), aim_radius, color, -1)
+
+        hud_lines = [
+            f"FPS: {task.fps:5.1f} | V_bullet: {task.bullet_speed_mps:.1f} m/s",
+            f"Dist: {task.distance_m:4.2f} m | Omega: {task.omega_rad_s:+.2f} rad/s",
+            f"Sigma_xy: {task.tracker_sigma_m * 100.0:4.1f} cm | Sigma_yaw: {task.yaw_sigma_rad * 57.2958:4.1f} deg",
+            f"NIS: {task.nis:5.2f} | Rej: {int(task.rejected):3d} | dT_imu: {task.imu_age_ms:4.1f} ms | dT_img: {task.state_age_ms:4.1f} ms",
+            f"FIRE: {'PERMIT [1]' if task.fire else 'HOLD [0]'}",
+        ]
+        for i, text in enumerate(hud_lines):
+            cv2.putText(
+                vis,
+                text,
+                (hud_x, hud_y0 + i * hud_step),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                hud_font_scale,
+                (0, 80, 255) if (i == 4 and task.fire) else (80, 255, 160),
+                hud_thickness,
+            )
+
+        if task.status_text:
+            cv2.putText(
+                vis,
+                task.status_text,
+                (hud_x, max(hud_y0 + len(hud_lines) * hud_step + 12, h // 2)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                hud_font_scale,
+                (0, 60, 255),
+                hud_thickness,
+            )
+
+        ok, enc = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
+        if not ok:
+            return None
+        return enc.tobytes()
+
+    def _encode_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with self._slot_cond:
+                while self._pending_task is None and not self._stop_event.is_set():
+                    self._slot_cond.wait(timeout=0.2)
+                if self._stop_event.is_set():
+                    break
+                task = self._pending_task
+                self._pending_task = None
+
+            if task is None:
                 continue
-            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
-            time.sleep(0.025)
+
+            try:
+                jpg = self._render_and_encode(task)
+            except Exception:
+                # 后台调试推流绝不允许抛出未捕获异常影响自瞄进程
+                continue
+
+            if jpg is not None:
+                with self._jpeg_cond:
+                    self._latest_jpeg = jpg
+                    self._jpeg_seq += 1
+                    self._jpeg_cond.notify_all()
 
     def render_and_push(
         self,
@@ -126,67 +492,52 @@ class WebDebugMonitor:
         state_age_ms: float = 0.0,
         status_text: str = "",
     ) -> Optional[np.ndarray]:
+        """非阻塞投递最新帧与 HUD 元数据至后台编码线程；无客户端或限频窗口内零开销返回。"""
         if not self.enable:
             return None
 
-        vis = bgr_frame.copy()
-        h, w = vis.shape[:2]
-        # 画面光学中心十字准星
-        cv2.drawMarker(vis, (w // 2, h // 2), (160, 160, 160), cv2.MARKER_CROSS, 24, 1)
+        now = time.perf_counter()
+        with self._client_lock:
+            if self._active_clients <= 0:
+                return None
+            if (
+                self._min_push_interval > 0.0
+                and self._last_push_mono > 0.0
+                and (now - self._last_push_mono) < self._min_push_interval
+            ):
+                return None
+            self._last_push_mono = now
 
-        # 绘制装甲板四角多边形 [TL, TR, BR, BL]
-        for det in detections:
-            pts = det.corners_px.astype(np.int32).reshape((-1, 1, 2))
-            cv2.polylines(vis, [pts], isClosed=True, color=(0, 255, 80), thickness=2)
-            tl = tuple(det.corners_px[0].astype(int))
-            cv2.putText(
-                vis,
-                f"ID:{det.robot_id} {det.confidence:.2f}",
-                (tl[0], max(18, tl[1] - 6)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.55,
-                (0, 255, 80),
-                2,
-            )
+        task = _RenderTask(
+            bgr_frame=bgr_frame,
+            detections=tuple(detections),
+            center_px=center_px,
+            aim_px=aim_px,
+            distance_m=distance_m,
+            omega_rad_s=omega_rad_s,
+            bullet_speed_mps=bullet_speed_mps,
+            fire=fire,
+            fps=fps,
+            tracker_sigma_m=tracker_sigma_m,
+            yaw_sigma_rad=yaw_sigma_rad,
+            nis=nis,
+            rejected=rejected,
+            imu_age_ms=imu_age_ms,
+            state_age_ms=state_age_ms,
+            status_text=status_text,
+        )
 
-        if center_px is not None and 0 <= center_px[0] < w and 0 <= center_px[1] < h:
-            cv2.circle(vis, (int(center_px[0]), int(center_px[1])), 6, (0, 220, 255), 2)
+        # 若外部未调用 start() 但仍直接测试 render_and_push，延迟启动后台编码线程
+        if self._worker_thread is None or not self._worker_thread.is_alive():
+            if not self._stop_event.is_set():
+                self._worker_thread = threading.Thread(
+                    target=self._encode_loop,
+                    name="web_monitor_encoder",
+                    daemon=True,
+                )
+                self._worker_thread.start()
 
-        if aim_px is not None and 0 <= aim_px[0] < w and 0 <= aim_px[1] < h:
-            color = (0, 0, 255) if fire else (255, 120, 0)
-            cv2.circle(vis, (int(aim_px[0]), int(aim_px[1])), 7, color, -1)
-
-        hud_lines = [
-            f"FPS: {fps:5.1f} | V_bullet: {bullet_speed_mps:.1f} m/s",
-            f"Dist: {distance_m:4.2f} m | Omega: {omega_rad_s:+.2f} rad/s",
-            f"Sigma_xy: {tracker_sigma_m * 100.0:4.1f} cm | Sigma_yaw: {yaw_sigma_rad * 57.2958:4.1f} deg",
-            f"NIS: {nis:5.2f} | Rej: {int(rejected):3d} | dT_imu: {imu_age_ms:4.1f} ms | dT_img: {state_age_ms:4.1f} ms",
-            f"FIRE: {'PERMIT [1]' if fire else 'HOLD [0]'}",
-        ]
-        for i, text in enumerate(hud_lines):
-            cv2.putText(
-                vis,
-                text,
-                (14, 30 + i * 28),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (0, 80, 255) if (i == 4 and fire) else (80, 255, 160),
-                2,
-            )
-
-        if status_text:
-            cv2.putText(
-                vis,
-                status_text,
-                (14, max(190, h // 2)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.7,
-                (0, 60, 255),
-                2,
-            )
-
-        ok, enc = cv2.imencode(".jpg", vis, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
-        if ok:
-            with self._lock:
-                self._latest_jpeg = enc.tobytes()
-        return vis
+        with self._slot_cond:
+            self._pending_task = task
+            self._slot_cond.notify()
+        return None

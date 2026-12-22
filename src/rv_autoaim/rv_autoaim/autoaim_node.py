@@ -218,6 +218,9 @@ class AutoaimNode(Node):
         self.declare_parameter("web_monitor.host", "0.0.0.0")
         self.declare_parameter("web_monitor.port", 5000)
         self.declare_parameter("web_monitor.jpeg_quality", 75)
+        self.declare_parameter("web_monitor.stream_width", 640)
+        self.declare_parameter("web_monitor.stream_height", 512)
+        self.declare_parameter("web_monitor.max_fps", 15.0)
 
         default_self = str(self.get_parameter("default_self_color").value).lower()
         self._self_color_id = 1 if default_self == "red" else 2
@@ -381,6 +384,9 @@ class AutoaimNode(Node):
             host=str(self.get_parameter("web_monitor.host").value),
             port=int(self.get_parameter("web_monitor.port").value),
             jpeg_quality=int(self.get_parameter("web_monitor.jpeg_quality").value),
+            stream_width=int(self.get_parameter("web_monitor.stream_width").value),
+            stream_height=int(self.get_parameter("web_monitor.stream_height").value),
+            max_fps=float(self.get_parameter("web_monitor.max_fps").value),
         )
         self.monitor.start()
 
@@ -792,7 +798,7 @@ class AutoaimNode(Node):
         status_text: str = "",
     ) -> None:
         """安全停机时刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
-        if not self.monitor.enable:
+        if not self.monitor.should_push():
             return
         nis, rejected = self._tracker_diagnostics()
         self.monitor.render_and_push(
@@ -871,7 +877,7 @@ class AutoaimNode(Node):
                 f"invalid image message: encoding={msg.encoding!r}, "
                 f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
             )
-            if self.monitor.enable:
+            if self.monitor.should_push():
                 placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
                 self._render_stop_monitor(
                     placeholder,
@@ -1114,8 +1120,8 @@ class AutoaimNode(Node):
                 )
         self._target_pub.publish(tgt_msg)
 
-        # 3. 可选渲染 Web Monitor 调试流
-        if self.monitor.enable:
+        # 3. 可选渲染 Web Monitor 调试流（无客户端或限频窗口内零开销跳过）
+        if self.monitor.should_push():
             c_px = (
                 self.pose_solver.project_world_point_to_pixel(center_world, imu_quat)
                 if out.tracking
@@ -1148,6 +1154,11 @@ class AutoaimNode(Node):
 
     def destroy_node(self) -> bool:
         self._capture_stop_event.set()
+        if hasattr(self, "monitor"):
+            try:
+                self.monitor.stop()
+            except Exception:
+                pass
         capture_still_alive = False
         if self._capture_thread is not None and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.0)
