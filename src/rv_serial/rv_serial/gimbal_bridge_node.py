@@ -110,6 +110,8 @@ class GimbalBridgeNode(Node):
         if self._shutting_down:
             return False
         with self._tx_lock:
+            if self._shutting_down:
+                return False
             if self._serial is not None and self._serial.is_open:
                 self._serial_ready = True
                 return True
@@ -225,8 +227,24 @@ class GimbalBridgeNode(Node):
     def _on_gimbal_cmd(self, msg: GimbalCmd) -> None:
         if not (math.isfinite(msg.yaw_target_rad) and math.isfinite(msg.pitch_target_rad)):
             return
+        recv_mono = time.monotonic()
         with self._tx_lock:
-            self._last_cmd_mono = time.monotonic()
+            if self._shutting_down:
+                return
+            # 等锁前已打接收时间戳；若等锁期间已超时，绝不下发过期开火包，改为补发安全停火包
+            if time.monotonic() - recv_mono > self.cmd_timeout_sec:
+                if not self._timeout_zero_sent and self._send_cmd_packet_locked(
+                    mode=GimbalCmd.MODE_HOLD_OR_SCAN,
+                    yaw_rad=0.0,
+                    pitch_rad=0.0,
+                    yaw_vel=0.0,
+                    pitch_vel=0.0,
+                    fire=GimbalCmd.FIRE_OFF,
+                    target_id=0,
+                ):
+                    self._timeout_zero_sent = True
+                return
+            self._last_cmd_mono = recv_mono
             self._timeout_zero_sent = False
             # 严格保持右手系唯一标准：不取反、不重复施加死区！
             self._send_cmd_packet_locked(
