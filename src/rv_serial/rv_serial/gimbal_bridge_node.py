@@ -192,6 +192,8 @@ class GimbalBridgeNode(Node):
 
             try:
                 with self._parser_lock:
+                    if self._serial is not ser:
+                        continue
                     frames = list(self._unpacker.feed(chunk))
                 for frame in frames:
                     if frame.cmd_id == CMD_ID_GIMBAL_STATE:
@@ -231,8 +233,12 @@ class GimbalBridgeNode(Node):
         with self._tx_lock:
             if self._shutting_down:
                 return
-            # 等锁前已打接收时间戳；若等锁期间已超时，绝不下发过期开火包，改为补发安全停火包
+            # 等锁前已打接收时间戳；若已有更新命令先处理，直接丢弃旧回调；
+            # 若等锁期间已超时，绝不下发过期开火包，改为记录时间并补发安全停火包
+            if recv_mono < self._last_cmd_mono:
+                return
             if time.monotonic() - recv_mono > self.cmd_timeout_sec:
+                self._last_cmd_mono = recv_mono
                 if not self._timeout_zero_sent and self._send_cmd_packet_locked(
                     mode=GimbalCmd.MODE_HOLD_OR_SCAN,
                     yaw_rad=0.0,
