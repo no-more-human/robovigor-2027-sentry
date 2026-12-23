@@ -16,6 +16,7 @@
 """
 import math
 import os
+import subprocess
 import threading
 import time
 
@@ -72,6 +73,7 @@ class GimbalBridgeNode(Node):
         self._tx_lock = threading.Lock()
         self._parser_lock = threading.Lock()
         self._serial: serial.Serial | None = None
+        self._opened_realpath: str | None = None
         self._serial_ready = False
         self._shutting_down = False
         self._unpacker = FrameUnpacker()
@@ -113,35 +115,74 @@ class GimbalBridgeNode(Node):
             f"legacy_9byte_tx={self.legacy_9byte_tx}"
         )
 
+    def _port_target_switched(self) -> bool:
+        opened = self._opened_realpath
+        if not self._serial_ready or opened is None:
+            return False
+        if not os.path.exists(self.serial_port_path):
+            return False
+        resolved = os.path.realpath(self.serial_port_path)
+        return resolved != opened and os.path.exists(resolved)
+
     def _connect_serial(self) -> bool:
         if self._shutting_down:
             return False
         with self._tx_lock:
             if self._shutting_down:
                 return False
+            resolved_port = os.path.realpath(self.serial_port_path)
             if self._serial is not None and self._serial.is_open:
-                self._serial_ready = True
-                return True
+                if (
+                    self._opened_realpath is not None
+                    and resolved_port != self._opened_realpath
+                    and os.path.exists(resolved_port)
+                ):
+                    self.get_logger().warn(
+                        f"Gimbal serial target switched ({self._opened_realpath} -> {resolved_port}), reopening"
+                    )
+                    try:
+                        self._serial.close()
+                    except Exception:
+                        pass
+                    self._serial = None
+                    self._opened_realpath = None
+                    self._serial_ready = False
+                else:
+                    self._serial_ready = True
+                    return True
             try:
                 ser = serial.Serial(
-                    port=self.serial_port_path,
+                    port=resolved_port,
                     baudrate=self.baud_rate,
                     timeout=0.02,
                     write_timeout=self.write_timeout_sec,
                 )
                 if os.path.exists("/bin/setserial"):
-                    os.system(f"/bin/setserial {self.serial_port_path} low_latency >/dev/null 2>&1")
+                    try:
+                        subprocess.run(
+                            ["/bin/setserial", resolved_port, "low_latency"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=0.5,
+                            check=False,
+                        )
+                    except Exception:
+                        pass
                 with self._parser_lock:
                     self._unpacker.reset()
                 self._serial = ser
+                self._opened_realpath = resolved_port
                 self._serial_ready = True
                 self._tx_timeout_count = 0
                 # 重连后清除停止包已发标志，确保断线期间被丢弃的超时停火包能被看门狗补发
                 self._timeout_zero_sent = False
-                self.get_logger().info(f"Connected to gimbal serial: {self.serial_port_path}")
+                self.get_logger().info(
+                    f"Connected to gimbal serial: {self.serial_port_path} -> {resolved_port}"
+                )
                 return True
             except Exception as exc:
                 self._serial = None
+                self._opened_realpath = None
                 self._serial_ready = False
                 now = time.monotonic()
                 if now - self._last_warn_time > 3.0:
@@ -155,6 +196,7 @@ class GimbalBridgeNode(Node):
                 return
             ser = self._serial
             self._serial = None
+            self._opened_realpath = None
             self._serial_ready = False
             if ser is not None:
                 try:
@@ -165,7 +207,7 @@ class GimbalBridgeNode(Node):
     def _on_reconnect_timer(self) -> None:
         if self._shutting_down:
             return
-        if not self._serial_ready:
+        if not self._serial_ready or self._port_target_switched():
             self._connect_serial()
         with self._tx_lock:
             if not self._shutting_down and not self._rx_thread.is_alive():
@@ -188,7 +230,7 @@ class GimbalBridgeNode(Node):
                     continue
                 waiting = ser.in_waiting
                 chunk = first + (ser.read(min(waiting, 1024)) if waiting > 0 else b"")
-            except (SerialException, OSError, TypeError) as exc:
+            except (SerialException, OSError, TypeError, ValueError) as exc:
                 if self._shutting_down:
                     break
                 self.get_logger().error(f"Gimbal RX error, reconnecting: {exc}")
@@ -364,6 +406,7 @@ class GimbalBridgeNode(Node):
             except Exception:
                 pass
             self._serial = None
+            self._opened_realpath = None
             self._serial_ready = False
             self._tx_timeout_count = 0
             return False
@@ -374,6 +417,7 @@ class GimbalBridgeNode(Node):
             except Exception:
                 pass
             self._serial = None
+            self._opened_realpath = None
             self._serial_ready = False
             self._tx_timeout_count = 0
             return False

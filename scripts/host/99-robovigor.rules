@@ -6,15 +6,19 @@
 # ==============================================================================
 
 # 1. 云台 STM32 / DJI C板 / 达妙主控 USB 虚拟串口 -> /dev/rv_gimbal (主要插在 Nano-A)
-#    同时提供独立别名并设置 link_priority（实车 1209:0001 优先），避免两类板同时接入时争用 /dev/rv_gimbal；
-#    若多块同型号板同时插在同一台机器，请结合 ATTRS{serial}=="xxxx" 区分，或在配置中显式指定独立别名
-SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", GROUP="dialout", MODE="0660", SYMLINK+="rv_gimbal", SYMLINK+="rv_gimbal_stm32", OPTIONS+="link_priority=5", RUN+="/bin/setserial /dev/%k low_latency"
+#    - 不同型号同时接入时：/dev/rv_gimbal 按 link_priority 选择（实车 1209:0001 为 10 > 0483:5740 默认 0）；
+#      若需固定选用某一型号，可在节点参数 serial_port 中显式指定分型号别名（/dev/rv_gimbal_1209 或 /dev/rv_gimbal_stm32）。
+#    - 多块同型号（相同 VID:PID）设备同时插在同一主机时：分型号别名同样会冲突，请结合 ATTRS{serial}=="xxxx"
+#      定制包含硬件唯一身份的别名，或在 serial_port 中直接配置 /dev/serial/by-id/...（无唯一序列号时用 /dev/serial/by-path/...）。
+SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", GROUP="dialout", MODE="0660", SYMLINK+="rv_gimbal", SYMLINK+="rv_gimbal_stm32", RUN+="/bin/setserial /dev/%k low_latency"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="0001", GROUP="dialout", MODE="0660", SYMLINK+="rv_gimbal", SYMLINK+="rv_gimbal_1209", OPTIONS+="link_priority=10"
 
 # 2. 底盘 STM32 / CH340 / CP2102 串口 -> /dev/rv_chassis (主要插在 Nano-B)
-SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", GROUP="dialout", MODE="0660", SYMLINK+="rv_chassis"
-SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", GROUP="dialout", MODE="0660", SYMLINK+="rv_chassis"
-# 若 Nano-B 也使用 STM32 原生 VCP (0483:5740)，独立插在 Nano-B 上时同样提供 /dev/rv_chassis 软链（保持与第 10 行一致的 dialout/0660 权限）：
+#    专用底盘转串口芯片（CH340 优先级 10、CP2102 优先级 8）高于 0483:5740（默认优先级 0），
+#    避免同一主机混插 0483:5740 云台与 CH340/CP2102 底盘时 /dev/rv_chassis 误指云台；Nano-B 单插 0483:5740 时仍可兜底。
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", GROUP="dialout", MODE="0660", SYMLINK+="rv_chassis", SYMLINK+="rv_chassis_ch340", OPTIONS+="link_priority=10"
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", GROUP="dialout", MODE="0660", SYMLINK+="rv_chassis", SYMLINK+="rv_chassis_cp2102", OPTIONS+="link_priority=8"
+# 若 Nano-B 也使用 STM32 原生 VCP (0483:5740)，独立插在 Nano-B 上时同样提供 /dev/rv_chassis 软链（保持默认优先级 0 与 dialout/0660 权限）：
 SUBSYSTEM=="tty", ATTRS{idVendor}=="0483", ATTRS{idProduct}=="5740", GROUP="dialout", MODE="0660", SYMLINK+="rv_chassis"
 
 # 3. 大恒图像 (Daheng Imaging Galaxy USB3 Vision) 工业相机权限与 USBFS 内存扩容 (1000MB 防高帧率丢帧)

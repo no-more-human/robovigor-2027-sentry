@@ -15,6 +15,7 @@
 ================================================================================
 """
 import math
+import os
 import threading
 import time
 
@@ -108,12 +109,12 @@ class ChassisBridgeNode(Node):
         self._tx_lock = threading.Lock()
         self._parser_lock = threading.Lock()
         self._serial: serial.Serial | None = None
+        self._opened_realpath: str | None = None
         self._serial_ready = False
         self._shutting_down = False
         self._unpacker = FrameUnpacker()
         self._tx_seq = 0
         self._tx_timeout_count = 0
-        self._conn_gen = 0
         # 自转默认开启：上电即按 spin_gear_default 转，行为树可随时覆盖
         self._spin_gear = int(self.get_parameter("spin_gear_default").value) & 0xFF
         self._last_cmd_mono = 0.0
@@ -160,18 +161,44 @@ class ChassisBridgeNode(Node):
             f"ChassisBridgeNode started: port={self.serial_port_path}, baud={self.baud_rate}"
         )
 
+    def _port_target_switched(self) -> bool:
+        opened = self._opened_realpath
+        if not self._serial_ready or opened is None:
+            return False
+        if not os.path.exists(self.serial_port_path):
+            return False
+        resolved = os.path.realpath(self.serial_port_path)
+        return resolved != opened and os.path.exists(resolved)
+
     def _connect_serial(self) -> bool:
         if self._shutting_down:
             return False
         with self._tx_lock:
             if self._shutting_down:
                 return False
+            resolved_port = os.path.realpath(self.serial_port_path)
             if self._serial is not None and self._serial.is_open:
-                self._serial_ready = True
-                return True
+                if (
+                    self._opened_realpath is not None
+                    and resolved_port != self._opened_realpath
+                    and os.path.exists(resolved_port)
+                ):
+                    self.get_logger().warn(
+                        f"Chassis serial target switched ({self._opened_realpath} -> {resolved_port}), reopening"
+                    )
+                    try:
+                        self._serial.close()
+                    except Exception:
+                        pass
+                    self._serial = None
+                    self._opened_realpath = None
+                    self._serial_ready = False
+                else:
+                    self._serial_ready = True
+                    return True
             try:
                 ser = serial.Serial(
-                    port=self.serial_port_path,
+                    port=resolved_port,
                     baudrate=self.baud_rate,
                     timeout=0.02,
                     write_timeout=self.write_timeout_sec,
@@ -179,15 +206,18 @@ class ChassisBridgeNode(Node):
                 with self._parser_lock:
                     self._unpacker.reset()
                 self._serial = ser
+                self._opened_realpath = resolved_port
                 self._serial_ready = True
                 self._tx_timeout_count = 0
-                self._conn_gen += 1
                 # 重连后清除急停已发标志，确保断线期间被丢弃的超时急停包能被看门狗补发
                 self._watchdog_stopped = False
-                self.get_logger().info(f"Connected to chassis serial: {self.serial_port_path}")
+                self.get_logger().info(
+                    f"Connected to chassis serial: {self.serial_port_path} -> {resolved_port}"
+                )
                 return True
             except Exception as exc:
                 self._serial = None
+                self._opened_realpath = None
                 self._serial_ready = False
                 now = time.monotonic()
                 if now - self._last_warn_time > 3.0:
@@ -201,6 +231,7 @@ class ChassisBridgeNode(Node):
                 return
             ser = self._serial
             self._serial = None
+            self._opened_realpath = None
             self._serial_ready = False
             if ser is not None:
                 try:
@@ -211,7 +242,7 @@ class ChassisBridgeNode(Node):
     def _on_reconnect(self) -> None:
         if self._shutting_down:
             return
-        if not self._serial_ready:
+        if not self._serial_ready or self._port_target_switched():
             self._connect_serial()
         with self._tx_lock:
             if not self._shutting_down and not self._rx_thread.is_alive():
@@ -222,7 +253,8 @@ class ChassisBridgeNode(Node):
                 self._rx_thread.start()
 
     def _on_spin_gear(self, msg: UInt8) -> None:
-        self._spin_gear = int(msg.data) & 0xFF
+        with self._tx_lock:
+            self._spin_gear = int(msg.data) & 0xFF
 
     def _on_cmd_vel(self, msg: Twist) -> None:
         if not (
@@ -231,89 +263,103 @@ class ChassisBridgeNode(Node):
             and math.isfinite(msg.angular.z)
         ):
             return
-        self._last_cmd_mono = time.monotonic()
-        self._watchdog_stopped = False
-        self._send_chassis_cmd(
-            vx=float(msg.linear.x),
-            vy=float(msg.linear.y),
-            wz=float(msg.angular.z),
-            spin_gear=self._spin_gear,
-        )
-
-    def _on_watchdog(self) -> None:
-        last_cmd_mono = self._last_cmd_mono
-        if self._shutting_down or last_cmd_mono <= 0.0:
-            return
-        if (time.monotonic() - last_cmd_mono) > self.cmd_timeout_sec and not self._watchdog_stopped:
-            self._send_chassis_cmd(
-                vx=0.0, vy=0.0, wz=0.0, spin_gear=0, watchdog_cmd_mono=last_cmd_mono
+        recv_mono = time.monotonic()
+        with self._tx_lock:
+            if self._shutting_down:
+                return
+            # 等锁前已打接收时间戳；若已有更新命令先处理，直接丢弃旧回调；
+            # 若等锁期间已超时，绝不下发过期速度包，改为记录时间并补发零速急停包
+            if recv_mono < self._last_cmd_mono:
+                return
+            if time.monotonic() - recv_mono > self.cmd_timeout_sec:
+                self._last_cmd_mono = recv_mono
+                if not self._watchdog_stopped and self._send_chassis_cmd_locked(
+                    vx=0.0, vy=0.0, wz=0.0, spin_gear=0
+                ):
+                    self._watchdog_stopped = True
+                return
+            self._last_cmd_mono = recv_mono
+            self._watchdog_stopped = False
+            self._send_chassis_cmd_locked(
+                vx=float(msg.linear.x),
+                vy=float(msg.linear.y),
+                wz=float(msg.angular.z),
+                spin_gear=self._spin_gear,
             )
 
-    def _send_chassis_cmd(
+    def _on_watchdog(self) -> None:
+        if self._shutting_down:
+            return
+        with self._tx_lock:
+            if self._shutting_down or self._last_cmd_mono <= 0.0:
+                return
+            if not self._serial_ready or self._serial is None:
+                return
+            age = time.monotonic() - self._last_cmd_mono
+            if age > self.cmd_timeout_sec and not self._watchdog_stopped:
+                if self._send_chassis_cmd_locked(vx=0.0, vy=0.0, wz=0.0, spin_gear=0):
+                    self._watchdog_stopped = True
+
+    def _send_chassis_cmd(self, vx: float, vy: float, wz: float, spin_gear: int) -> bool:
+        with self._tx_lock:
+            return self._send_chassis_cmd_locked(vx=vx, vy=vy, wz=wz, spin_gear=spin_gear)
+
+    def _send_chassis_cmd_locked(
         self,
         vx: float,
         vy: float,
         wz: float,
         spin_gear: int,
-        watchdog_cmd_mono: float | None = None,
     ) -> bool:
-        if not self._serial_ready:
+        if not self._serial_ready or self._serial is None:
             return False
-        with self._tx_lock:
-            if not self._serial_ready or self._serial is None:
-                return False
-            conn_gen = self._conn_gen
-            seq = self._tx_seq
-            self._tx_seq = (self._tx_seq + 1) & 0xFF
-            payload = ChassisCmdPayload(
-                vx_m_s=vx,
-                vy_m_s=vy,
-                wz_rad_s=0.0 if self.spin_zero_wz and spin_gear else wz,
-                spin_gear=spin_gear,
-                follow_gimbal=self.follow_gimbal,
-            ).to_bytes()
-            pkt = pack_frame(CMD_ID_CHASSIS_CMD, payload, seq)
-            try:
-                written = self._serial.write(pkt)
-                if written != len(pkt):
-                    raise SerialTimeoutException(f"Partial chassis TX write: {written}/{len(pkt)} bytes")
-                self._tx_timeout_count = 0
-                if (
-                    watchdog_cmd_mono is not None
-                    and self._conn_gen == conn_gen
-                    and self._last_cmd_mono == watchdog_cmd_mono
-                ):
-                    self._watchdog_stopped = True
-                return True
-            except SerialTimeoutException as exc:
-                self._tx_timeout_count += 1
-                if self._tx_timeout_count < self.max_consecutive_tx_timeouts:
-                    self.get_logger().warn(
-                        f"Chassis TX write timeout ({self._tx_timeout_count}/"
-                        f"{self.max_consecutive_tx_timeouts}): {exc}"
-                    )
-                    return False
-                self.get_logger().error(
-                    f"Chassis TX timed out {self._tx_timeout_count} times consecutively, closing port: {exc}"
+        seq = self._tx_seq
+        self._tx_seq = (self._tx_seq + 1) & 0xFF
+        payload = ChassisCmdPayload(
+            vx_m_s=vx,
+            vy_m_s=vy,
+            wz_rad_s=0.0 if self.spin_zero_wz and spin_gear else wz,
+            spin_gear=spin_gear,
+            follow_gimbal=self.follow_gimbal,
+        ).to_bytes()
+        pkt = pack_frame(CMD_ID_CHASSIS_CMD, payload, seq)
+        try:
+            written = self._serial.write(pkt)
+            if written != len(pkt):
+                raise SerialTimeoutException(f"Partial chassis TX write: {written}/{len(pkt)} bytes")
+            self._tx_timeout_count = 0
+            return True
+        except SerialTimeoutException as exc:
+            self._tx_timeout_count += 1
+            if self._tx_timeout_count < self.max_consecutive_tx_timeouts:
+                self.get_logger().warn(
+                    f"Chassis TX write timeout ({self._tx_timeout_count}/"
+                    f"{self.max_consecutive_tx_timeouts}): {exc}"
                 )
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-                self._serial = None
-                self._serial_ready = False
-                self._tx_timeout_count = 0
                 return False
-            except (SerialException, OSError) as exc:
-                self.get_logger().error(f"Chassis TX error, closing port: {exc}")
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-                self._serial = None
-                self._serial_ready = False
-                self._tx_timeout_count = 0
-                return False
+            self.get_logger().error(
+                f"Chassis TX timed out {self._tx_timeout_count} times consecutively, closing port: {exc}"
+            )
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+            self._opened_realpath = None
+            self._serial_ready = False
+            self._tx_timeout_count = 0
+            return False
+        except (SerialException, OSError) as exc:
+            self.get_logger().error(f"Chassis TX error, closing port: {exc}")
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+            self._opened_realpath = None
+            self._serial_ready = False
+            self._tx_timeout_count = 0
+            return False
 
     def _rx_loop(self) -> None:
         while not self._shutting_down:
@@ -328,7 +374,7 @@ class ChassisBridgeNode(Node):
                     continue
                 waiting = ser.in_waiting
                 chunk = first + (ser.read(min(waiting, 1024)) if waiting > 0 else b"")
-            except (SerialException, OSError, TypeError) as exc:
+            except (SerialException, OSError, TypeError, ValueError) as exc:
                 if self._shutting_down:
                     break
                 self.get_logger().error(f"Chassis RX error, reconnecting: {exc}")
