@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 
+import cv2
 import numpy as np
 
 PKG_ROOT = Path(__file__).resolve().parents[1]
@@ -36,3 +37,37 @@ def test_postprocess_rotate_180() -> None:
     np.testing.assert_array_equal(out_rot[2, 3], [50, 100, 200])
     np.testing.assert_array_equal(out_rot[2, 0], [30, 20, 10])
     np.testing.assert_array_equal(out_rot[0, 0], [0, 0, 0])
+
+
+def test_bayer_rotation_matches_decode_first() -> None:
+    rng = np.random.default_rng(42)
+    for code in (cv2.COLOR_BayerBG2BGR, cv2.COLOR_BayerRG2BGR,
+                 cv2.COLOR_BayerGB2BGR, cv2.COLOR_BayerGR2BGR, cv2.COLOR_GRAY2BGR):
+        for shape in ((48, 64), (47, 64), (48, 63), (47, 63)):
+            raw = rng.integers(0, 256, shape, dtype=np.uint8)
+            reference = cv2.cvtColor(raw, code)
+            np.testing.assert_array_equal(postprocess_galaxy_frame(raw, False, code), reference)
+            expected = cv2.rotate(reference, cv2.ROTATE_180)
+            np.testing.assert_array_equal(postprocess_galaxy_frame(raw, True, code), expected)
+            raw12 = raw.astype(np.uint16) << 4
+            np.testing.assert_array_equal(postprocess_galaxy_frame(raw12, True, code, 4), expected)
+
+
+def test_bayer_red_blue_and_buffer_reuse() -> None:
+    for pattern, code in (("RGGB", cv2.COLOR_BayerBG2BGR), ("BGGR", cv2.COLOR_BayerRG2BGR),
+                          ("GRBG", cv2.COLOR_BayerGB2BGR), ("GBRG", cv2.COLOR_BayerGR2BGR)):
+        raw = np.empty((32, 48), dtype=np.uint8)
+        for i, channel in enumerate(pattern):
+            raw[i // 2::2, i % 2:24:2] = {"R": 220, "G": 90, "B": 20}[channel]
+            raw[i // 2::2, 24 + i % 2::2] = {"R": 20, "G": 90, "B": 220}[channel]
+        raw.setflags(write=False)
+        scratch = np.empty_like(raw)
+        first = postprocess_galaxy_frame(raw, True, code, rotation_buffer=scratch)
+        np.testing.assert_array_equal(scratch, raw[::-1, ::-1])
+        np.testing.assert_array_equal(first[16, 10], [220, 90, 20])
+        np.testing.assert_array_equal(first[16, 38], [20, 90, 220])
+        saved = first.copy()
+        second = postprocess_galaxy_frame(np.zeros_like(raw), True, code, rotation_buffer=scratch)
+        assert not np.shares_memory(first, second)
+        np.testing.assert_array_equal(first, saved)
+        assert not second.any()

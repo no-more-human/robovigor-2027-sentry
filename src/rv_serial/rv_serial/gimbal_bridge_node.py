@@ -77,7 +77,6 @@ class GimbalBridgeNode(Node):
         self._unpacker = FrameUnpacker()
         self._tx_seq = 0
         self._tx_timeout_count = 0
-        self._conn_gen = 0
         self._last_cmd_mono = 0.0
         self._timeout_zero_sent = False
         self._last_warn_time = 0.0
@@ -118,6 +117,8 @@ class GimbalBridgeNode(Node):
         if self._shutting_down:
             return False
         with self._tx_lock:
+            if self._shutting_down:
+                return False
             if self._serial is not None and self._serial.is_open:
                 self._serial_ready = True
                 return True
@@ -135,7 +136,6 @@ class GimbalBridgeNode(Node):
                 self._serial = ser
                 self._serial_ready = True
                 self._tx_timeout_count = 0
-                self._conn_gen += 1
                 # 重连后清除停止包已发标志，确保断线期间被丢弃的超时停火包能被看门狗补发
                 self._timeout_zero_sent = False
                 self.get_logger().info(f"Connected to gimbal serial: {self.serial_port_path}")
@@ -200,6 +200,8 @@ class GimbalBridgeNode(Node):
 
             try:
                 with self._parser_lock:
+                    if self._serial is not ser:
+                        continue
                     frames = list(self._unpacker.feed(chunk))
                 for frame in frames:
                     if frame.cmd_id == CMD_ID_GIMBAL_STATE:
@@ -235,36 +237,60 @@ class GimbalBridgeNode(Node):
     def _on_gimbal_cmd(self, msg: GimbalCmd) -> None:
         if not (math.isfinite(msg.yaw_target_rad) and math.isfinite(msg.pitch_target_rad)):
             return
-        self._last_cmd_mono = time.monotonic()
-        self._timeout_zero_sent = False
-
-        # 严格保持右手系唯一标准：不取反、不重复施加死区！
-        self._send_cmd_packet(
-            mode=int(msg.mode),
-            yaw_rad=float(msg.yaw_target_rad),
-            pitch_rad=float(msg.pitch_target_rad),
-            yaw_vel=float(msg.yaw_vel_ff_rad_s),
-            pitch_vel=float(msg.pitch_vel_ff_rad_s),
-            fire=int(msg.fire),
-            target_id=int(msg.target_id),
-        )
+        recv_mono = time.monotonic()
+        with self._tx_lock:
+            if self._shutting_down:
+                return
+            # 等锁前已打接收时间戳；若已有更新命令先处理，直接丢弃旧回调；
+            # 若等锁期间已超时，绝不下发过期开火包，改为记录时间并补发安全停火包
+            if recv_mono < self._last_cmd_mono:
+                return
+            if time.monotonic() - recv_mono > self.cmd_timeout_sec:
+                self._last_cmd_mono = recv_mono
+                if not self._timeout_zero_sent and self._send_cmd_packet_locked(
+                    mode=GimbalCmd.MODE_HOLD_OR_SCAN,
+                    yaw_rad=0.0,
+                    pitch_rad=0.0,
+                    yaw_vel=0.0,
+                    pitch_vel=0.0,
+                    fire=GimbalCmd.FIRE_OFF,
+                    target_id=0,
+                ):
+                    self._timeout_zero_sent = True
+                return
+            self._last_cmd_mono = recv_mono
+            self._timeout_zero_sent = False
+            # 严格保持右手系唯一标准：不取反、不重复施加死区！
+            self._send_cmd_packet_locked(
+                mode=int(msg.mode),
+                yaw_rad=float(msg.yaw_target_rad),
+                pitch_rad=float(msg.pitch_target_rad),
+                yaw_vel=float(msg.yaw_vel_ff_rad_s),
+                pitch_vel=float(msg.pitch_vel_ff_rad_s),
+                fire=int(msg.fire),
+                target_id=int(msg.target_id),
+            )
 
     def _on_watchdog_timer(self) -> None:
-        last_cmd_mono = self._last_cmd_mono
-        if self._shutting_down or last_cmd_mono <= 0.0:
+        if self._shutting_down:
             return
-        age = time.monotonic() - last_cmd_mono
-        if age > self.cmd_timeout_sec and not self._timeout_zero_sent:
-            self._send_cmd_packet(
-                mode=GimbalCmd.MODE_HOLD_OR_SCAN,
-                yaw_rad=0.0,
-                pitch_rad=0.0,
-                yaw_vel=0.0,
-                pitch_vel=0.0,
-                fire=GimbalCmd.FIRE_OFF,
-                target_id=0,
-                watchdog_cmd_mono=last_cmd_mono,
-            )
+        with self._tx_lock:
+            if self._shutting_down or self._last_cmd_mono <= 0.0:
+                return
+            if not self._serial_ready or self._serial is None:
+                return
+            age = time.monotonic() - self._last_cmd_mono
+            if age > self.cmd_timeout_sec and not self._timeout_zero_sent:
+                if self._send_cmd_packet_locked(
+                    mode=GimbalCmd.MODE_HOLD_OR_SCAN,
+                    yaw_rad=0.0,
+                    pitch_rad=0.0,
+                    yaw_vel=0.0,
+                    pitch_vel=0.0,
+                    fire=GimbalCmd.FIRE_OFF,
+                    target_id=0,
+                ):
+                    self._timeout_zero_sent = True
 
     def _send_cmd_packet(
         self,
@@ -275,72 +301,82 @@ class GimbalBridgeNode(Node):
         pitch_vel: float,
         fire: int,
         target_id: int,
-        watchdog_cmd_mono: float | None = None,
     ) -> bool:
-        if not self._serial_ready:
-            return False
         with self._tx_lock:
-            if not self._serial_ready or self._serial is None:
-                return False
-            conn_gen = self._conn_gen
-            seq = self._tx_seq
-            self._tx_seq = (self._tx_seq + 1) & 0xFF
-            if self.legacy_9byte_tx:
-                pkt = pack_legacy_autoaim_0401(
-                    math.degrees(yaw_rad), math.degrees(pitch_rad), fire, seq
+            return self._send_cmd_packet_locked(
+                mode=mode,
+                yaw_rad=yaw_rad,
+                pitch_rad=pitch_rad,
+                yaw_vel=yaw_vel,
+                pitch_vel=pitch_vel,
+                fire=fire,
+                target_id=target_id,
+            )
+
+    def _send_cmd_packet_locked(
+        self,
+        mode: int,
+        yaw_rad: float,
+        pitch_rad: float,
+        yaw_vel: float,
+        pitch_vel: float,
+        fire: int,
+        target_id: int,
+    ) -> bool:
+        if not self._serial_ready or self._serial is None:
+            return False
+        seq = self._tx_seq
+        self._tx_seq = (self._tx_seq + 1) & 0xFF
+        if self.legacy_9byte_tx:
+            pkt = pack_legacy_autoaim_0401(
+                math.degrees(yaw_rad), math.degrees(pitch_rad), fire, seq
+            )
+        else:
+            payload = GimbalCmdPayload(
+                mode=mode,
+                yaw_target_rad=yaw_rad,
+                pitch_target_rad=pitch_rad,
+                yaw_vel_ff_rad_s=yaw_vel,
+                pitch_vel_ff_rad_s=pitch_vel,
+                fire=fire,
+                target_id=target_id,
+            ).to_bytes()
+            pkt = pack_frame(CMD_ID_GIMBAL_CMD, payload, seq)
+        try:
+            written = self._serial.write(pkt)
+            if written != len(pkt):
+                raise SerialTimeoutException(f"Partial gimbal TX write: {written}/{len(pkt)} bytes")
+            self._tx_timeout_count = 0
+            return True
+        except SerialTimeoutException as exc:
+            self._tx_timeout_count += 1
+            if self._tx_timeout_count < self.max_consecutive_tx_timeouts:
+                self.get_logger().warn(
+                    f"Gimbal TX write timeout ({self._tx_timeout_count}/"
+                    f"{self.max_consecutive_tx_timeouts}): {exc}"
                 )
-            else:
-                payload = GimbalCmdPayload(
-                    mode=mode,
-                    yaw_target_rad=yaw_rad,
-                    pitch_target_rad=pitch_rad,
-                    yaw_vel_ff_rad_s=yaw_vel,
-                    pitch_vel_ff_rad_s=pitch_vel,
-                    fire=fire,
-                    target_id=target_id,
-                ).to_bytes()
-                pkt = pack_frame(CMD_ID_GIMBAL_CMD, payload, seq)
+                return False
+            self.get_logger().error(
+                f"Gimbal TX timed out {self._tx_timeout_count} times consecutively, closing port: {exc}"
+            )
             try:
-                written = self._serial.write(pkt)
-                if written != len(pkt):
-                    raise SerialTimeoutException(f"Partial gimbal TX write: {written}/{len(pkt)} bytes")
-                self._tx_timeout_count = 0
-                if (
-                    watchdog_cmd_mono is not None
-                    and self._conn_gen == conn_gen
-                    and self._last_cmd_mono == watchdog_cmd_mono
-                ):
-                    self._timeout_zero_sent = True
-                return True
-            except SerialTimeoutException as exc:
-                self._tx_timeout_count += 1
-                if self._tx_timeout_count < self.max_consecutive_tx_timeouts:
-                    self.get_logger().warn(
-                        f"Gimbal TX write timeout ({self._tx_timeout_count}/"
-                        f"{self.max_consecutive_tx_timeouts}): {exc}"
-                    )
-                    return False
-                self.get_logger().error(
-                    f"Gimbal TX timed out {self._tx_timeout_count} times consecutively, closing port: {exc}"
-                )
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-                self._serial = None
-                self._serial_ready = False
-                self._tx_timeout_count = 0
-                return False
-            except (SerialException, OSError) as exc:
-                self.get_logger().error(f"Gimbal TX error, closing port: {exc}")
-                try:
-                    self._serial.close()
-                except Exception:
-                    pass
-                self._serial = None
-                self._serial_ready = False
-                self._tx_timeout_count = 0
-                return False
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+            self._serial_ready = False
+            self._tx_timeout_count = 0
+            return False
+        except (SerialException, OSError) as exc:
+            self.get_logger().error(f"Gimbal TX error, closing port: {exc}")
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+            self._serial_ready = False
+            self._tx_timeout_count = 0
+            return False
 
     def destroy_node(self) -> bool:
         self._shutting_down = True

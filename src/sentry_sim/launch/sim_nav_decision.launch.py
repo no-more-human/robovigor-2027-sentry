@@ -13,9 +13,10 @@ from pathlib import Path
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+from launch_ros.actions import SetRemap
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -39,13 +40,17 @@ def generate_launch_description() -> LaunchDescription:
                 PythonLaunchDescriptionSource(str(perc_share / "launch" / "perception.launch.py")),
                 launch_arguments={"use_sim_time": "true", "enable_scan": "true"}.items(),
             ),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(nav_share / "launch" / "navigation.launch.py")),
-                launch_arguments={
-                    "use_sim_time": "true",
-                    "robot_color": LaunchConfiguration("robot_color"),
-                }.items(),
-            ),
+            GroupAction([
+                # Gazebo's OmniDrive publishes wheel feedback on /odom.
+                SetRemap(src="/chassis/odom", dst="/odom"),
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(str(nav_share / "launch" / "navigation.launch.py")),
+                    launch_arguments={
+                        "use_sim_time": "true",
+                        "robot_color": LaunchConfiguration("robot_color"),
+                    }.items(),
+                ),
+            ]),
             # sentry_decision 已清空待重写；完成后恢复此处的 decision.launch.py 引入
         ]
     )

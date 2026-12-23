@@ -12,6 +12,7 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
@@ -25,7 +26,8 @@ def _nodes(context):
     params = str(share / 'config/nav2_omni_mppi.yaml')
     use_sim = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
     common = {'use_sim_time': use_sim}
-    remap_tf = [('/tf', 'tf'), ('/tf_static', 'tf_static')]
+    simulation = IfCondition(LaunchConfiguration('use_sim_time')).evaluate(context)
+    odom_remaps = [('/chassis/odom', '/odom')] if simulation else []
     lifecycle_nodes_a = ['map_server', 'keepout_mask_server', 'costmap_filter_info_server']
     lifecycle_nodes_b = ['controller_server', 'planner_server', 'behavior_server', 'bt_navigator']
     return [
@@ -39,7 +41,7 @@ def _nodes(context):
              output='screen', parameters=[common, {'autostart': True, 'node_names': lifecycle_nodes_a}]),
         # 控制器发的原始指令走 _raw，过了限速节点才落到 twist_mux 听的 /cmd_vel_nav
         Node(package='nav2_controller', executable='controller_server', output='screen',
-             parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav_raw')]),
+             parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav_raw')] + odom_remaps),
         # 拐角速度剖面：直道跑满 / 拐角收油。纯指令缩放，不改 MPPI 任何参数。
         # 链路: controller_server -> cmd_vel_nav_raw -> 本节点 -> cmd_vel_nav -> twist_mux
         Node(package='sentry_navigation', executable='corner_speed_limiter',
@@ -51,7 +53,7 @@ def _nodes(context):
         Node(package='nav2_behaviors', executable='behavior_server', name='behavior_server', output='screen',
              parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav_raw')]),
         Node(package='nav2_bt_navigator', executable='bt_navigator', name='bt_navigator', output='screen',
-             parameters=[params, common]),
+             parameters=[params, common], remappings=odom_remaps),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager', name='lifecycle_manager_nav',
              output='screen', parameters=[common, {'autostart': True, 'node_names': lifecycle_nodes_b}]),
         Node(package='twist_mux', executable='twist_mux', output='screen',

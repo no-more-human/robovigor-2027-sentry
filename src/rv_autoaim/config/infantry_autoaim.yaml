@@ -26,15 +26,15 @@ autoaim_node:
       wb_red: 1.52
       wb_green: 1.00
       wb_blue: 1.38
-      rotate_180: false
+      rotate_180: true
     geometry:
       small_armor_width_m: 0.135
       small_armor_height_m: 0.055
       armor_pitch_rad: 0.261799
-      camera_matrix: [1666.67, 0.0, 640.0, 0.0, 1666.67, 512.0, 0.0, 0.0, 1.0]
-      dist_coeffs: [-0.0852, 0.1140, 0.0002, -0.0003, 0.0]
-      cam_in_gimbal_flu_m: [0.090, 0.000, -0.050]
-      muzzle_in_gimbal_flu_m: [0.175, 0.000, 0.000]
+      camera_matrix: [1296.9322, 0.0, 654.7218, 0.0, 1298.5305, 528.8965, 0.0, 0.0, 1.0]
+      dist_coeffs: [-0.20302, 0.097617, 0.000197, 0.000394, 0.123319]
+      cam_in_gimbal_flu_m: [0.095, 0.000, -0.055]
+      muzzle_in_gimbal_flu_m: [0.180, 0.000, 0.000]
     tracker:
       type: "robot_ekf"
       max_lost_sec: 0.30

@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 import ctypes
 import ctypes.util
 import logging
+import threading
 import yaml
 
 import cv2
@@ -307,6 +308,7 @@ class YoloArmorDetector(BaseArmorDetector):
         self._input_name = ""
         self._input_hw: Tuple[int, int] = (256, 256)
         self._active_backend = "uninitialized"
+        self._preprocess_buffers = threading.local()
         self._labels_cfg = self._load_labels(Path(labels_yaml))
         self._init_session()
 
@@ -422,21 +424,27 @@ class YoloArmorDetector(BaseArmorDetector):
         return self._active_backend
 
     def _preprocess(self, bgr_frame: np.ndarray) -> Tuple[np.ndarray, float, Tuple[float, float]]:
+        """返回的 blob 由当前线程复用，仅在下一次预处理前有效。"""
         h0, w0 = bgr_frame.shape[:2]
         th, tw = self._input_hw
         scale = min(tw / w0, th / h0)
         nw, nh = int(round(w0 * scale)), int(round(h0 * scale))
-        resized = cv2.resize(bgr_frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        left, top = (tw - nw) // 2, (th - nh) // 2
 
-        dw, dh = (tw - nw) * 0.5, (th - nh) * 0.5
-        top, bottom = int(round(dh - 0.1)), int(round(dh + 0.1))
-        left, right = int(round(dw - 0.1)), int(round(dw + 0.1))
-        padded = cv2.copyMakeBorder(
-            resized, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114)
-        )
-        rgb = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB)
-        blob = rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255.0
-        return np.ascontiguousarray(blob), scale, (float(left), float(top))
+        # 缩放区域改变时重建画布，防止旧图像残留在新的填充区。
+        buffers = self._preprocess_buffers
+        layout = (th, tw, nh, nw, bgr_frame.dtype)
+        if getattr(buffers, "layout", None) != layout:
+            buffers.padded = np.full((th, tw, 3), 114, dtype=bgr_frame.dtype)
+            buffers.blob = np.empty((1, 3, th, tw), dtype=np.float32)
+            buffers.layout = layout
+
+        roi = buffers.padded[top:top + nh, left:left + nw]
+        cv2.resize(bgr_frame, (nw, nh), dst=roi, interpolation=cv2.INTER_LINEAR)
+        # 通道反转和转置只创建视图，归一化直接写入连续的 NCHW 缓冲区。
+        rgb_chw = buffers.padded[:, :, ::-1].transpose(2, 0, 1)
+        np.divide(rgb_chw, np.float32(255.0), out=buffers.blob[0], dtype=np.float32)
+        return buffers.blob, scale, (float(left), float(top))
 
     def detect(self, bgr_frame: np.ndarray, enemy_color_id: int) -> List[ArmorDetection]:
         if self._trt_runner is None and self._session is None:

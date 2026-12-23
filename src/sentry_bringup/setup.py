@@ -18,6 +18,7 @@ setup(
     entry_points={"console_scripts": [
         "navigation_ceasefire = sentry_bringup.navigation_ceasefire:main",
     ]},
+    tests_require=["pytest"],
     zip_safe=True,
     maintainer="RoboVigor Algorithm Team",
     maintainer_email="captain@robovigor.org",

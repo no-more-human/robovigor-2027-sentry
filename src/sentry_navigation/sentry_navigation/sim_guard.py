@@ -126,7 +126,10 @@ def spin_command(w, speed, nearest, scale, enabled, rate):
 
 
 def main(args=None):
+    import signal
+
     import rclpy
+    from rclpy.signals import SignalHandlerOptions
     from rclpy.node import Node
     from rclpy.qos import qos_profile_sensor_data
     from geometry_msgs.msg import Twist
@@ -298,11 +301,26 @@ def main(args=None):
                     self.get_logger().info(reason)
             self.pub.publish(out)
 
-    rclpy.init(args=args)
+    # Keep the ROS context alive until the final stop command is published.
+    stopping = False
+
+    def request_stop(_signum, _frame):
+        nonlocal stopping
+        stopping = True
+
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     node = Guard()
+    previous = {sig: signal.signal(sig, request_stop) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        rclpy.spin(node)
+        while not stopping and rclpy.ok():
+            # Wall-time bound also lets us exit when Gazebo is paused.
+            rclpy.spin_once(node, timeout_sec=0.05)
     finally:
-        node.pub.publish(Twist())
-        node.destroy_node()
-        rclpy.try_shutdown()
+        try:
+            if node.context.ok():
+                node.pub.publish(Twist())
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+            node.destroy_node()
+            rclpy.try_shutdown()

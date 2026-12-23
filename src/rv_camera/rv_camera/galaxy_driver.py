@@ -19,18 +19,47 @@ import cv2
 import numpy as np
 
 
-def postprocess_galaxy_frame(frame_np: np.ndarray, rotate_180: bool = False) -> np.ndarray:
-    """对大恒 SDK 转换后的图像帧做后处理（按需软件旋转 180°）。
+# 宽高均为偶数时，旋转 180° 使 Bayer 2×2 单元的对角位置互换。
+_ROTATED_BAYER_CODE = {
+    cv2.COLOR_BayerBG2BGR: cv2.COLOR_BayerRG2BGR,
+    cv2.COLOR_BayerRG2BGR: cv2.COLOR_BayerBG2BGR,
+    cv2.COLOR_BayerGB2BGR: cv2.COLOR_BayerGR2BGR,
+    cv2.COLOR_BayerGR2BGR: cv2.COLOR_BayerGB2BGR,
+}
 
-    说明：
-      1. 实车大恒 gxipy SDK 的 raw.convert("RGB").get_numpy_array() 产出通道顺序已与
-         OpenCV BGR 对齐（与 2026 旧仓一致）；若再调用 COLOR_RGB2BGR 会导致红蓝对调；
-      2. 采用软件 cv2.rotate(ROTATE_180) 而非硬件 ReverseX/ReverseY，避免部分机型硬件翻转
-         改变 Bayer 阵列顺序导致色偏。
+
+def postprocess_galaxy_frame(
+    frame_np: np.ndarray,
+    rotate_180: bool = False,
+    bayer_cvt_code: int = cv2.COLOR_BayerBG2BGR,
+    uint16_shift: int = 8,
+    rotation_buffer: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """将大恒原始/转换帧统一为 OpenCV 标准 BGR 图像，并按需软件旋转 180°。
+
+    偶数宽高的 Bayer 帧先旋转单通道图，再按新排列去马赛克。
+    rotation_buffer 仅用于单通道临时存储，返回的 BGR 帧拥有独立内存。
+    奇数尺寸、其他转换码和已解码帧沿用原有的输出端旋转。
     """
+    if frame_np.dtype != np.uint8:
+        if frame_np.dtype == np.uint16:
+            shift = max(0, int(uint16_shift))
+            frame_np = np.clip(frame_np >> shift, 0, 255).astype(np.uint8)
+        else:
+            frame_np = np.clip(frame_np, 0, 255).astype(np.uint8)
+
+    if frame_np.ndim == 2:
+        if rotate_180 and bayer_cvt_code in _ROTATED_BAYER_CODE:
+            height, width = frame_np.shape
+            if height % 2 == 0 and width % 2 == 0:
+                rotated = cv2.flip(frame_np, -1, dst=rotation_buffer)
+                return cv2.cvtColor(rotated, _ROTATED_BAYER_CODE[bayer_cvt_code])
+        bgr_frame = cv2.cvtColor(frame_np, bayer_cvt_code)
+    else:
+        bgr_frame = frame_np
     if rotate_180:
-        return cv2.rotate(frame_np, cv2.ROTATE_180)
-    return frame_np
+        return cv2.rotate(bgr_frame, cv2.ROTATE_180)
+    return bgr_frame
 
 
 class GalaxyCameraDriver:
@@ -59,6 +88,8 @@ class GalaxyCameraDriver:
         self._gx = None
         self._device_manager = None
         self._cam = None
+        self._bayer_cvt_code: int = cv2.COLOR_BayerBG2BGR
+        self._uint16_shift: Optional[int] = None
         self._lock = threading.Lock()
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_ts: float = 0.0
@@ -111,9 +142,67 @@ class GalaxyCameraDriver:
         self.set_exposure(self.exposure_us)
         self.set_gain(self.gain_db)
         self.set_white_balance(*self.wb_rgb)
+        self._bayer_cvt_code = self._resolve_bayer_cvt_code()
+        self._uint16_shift = self._resolve_uint16_shift()
 
         self._cam.stream_on()
         return True
+
+    def _get_pixel_format_name(self) -> str:
+        """读取相机当前 PixelFormat 名称（大写），不可用时返回空串。"""
+        if self._cam is None:
+            return ""
+        try:
+            if not self._cam.PixelFormat.is_implemented():
+                return ""
+            raw_fmt = self._cam.PixelFormat.get()
+            if isinstance(raw_fmt, tuple) and len(raw_fmt) >= 2:
+                return str(raw_fmt[1]).upper()
+            return str(raw_fmt).upper()
+        except Exception:
+            return ""
+
+    def _resolve_uint16_shift(self) -> Optional[int]:
+        """按相机固定像素位深确定 uint16 -> uint8 的恒定右移位数；无法识别时返回 None 以回退 SDK 转换。"""
+        fmt_name = self._get_pixel_format_name()
+        if "10" in fmt_name:
+            return 2
+        if "12" in fmt_name:
+            return 4
+        if "14" in fmt_name:
+            return 6
+        if "16" in fmt_name:
+            return 8
+        return None
+
+    def _resolve_bayer_cvt_code(self) -> int:
+        """按大恒相机 PixelColorFilter / PixelFormat 映射到 OpenCV 转换码。"""
+        default_code = cv2.COLOR_BayerBG2BGR
+        if self._cam is None or self._gx is None:
+            return default_code
+        try:
+            if not self._cam.PixelColorFilter.is_implemented():
+                # 黑白相机通常未实现 PixelColorFilter，按 PixelFormat 识别 Mono* 避免误去马赛克
+                if "MONO" in self._get_pixel_format_name():
+                    return cv2.COLOR_GRAY2BGR
+                return default_code
+            entry = getattr(self._gx, "GxPixelColorFilterEntry", None)
+            if entry is None:
+                return default_code
+            raw_filter = self._cam.PixelColorFilter.get()
+            filter_val = raw_filter[0] if isinstance(raw_filter, tuple) else raw_filter
+            mapping = {
+                entry.BAYER_RG: cv2.COLOR_BayerBG2BGR,
+                entry.BAYER_BG: cv2.COLOR_BayerRG2BGR,
+                entry.BAYER_GR: cv2.COLOR_BayerGB2BGR,
+                entry.BAYER_GB: cv2.COLOR_BayerGR2BGR,
+            }
+            none_val = getattr(entry, "NONE", None)
+            if none_val is not None:
+                mapping[none_val] = cv2.COLOR_GRAY2BGR
+            return mapping.get(filter_val, default_code)
+        except Exception:
+            return default_code
 
     def start(self) -> None:
         if self._cam is None and not self.open():
@@ -136,6 +225,7 @@ class GalaxyCameraDriver:
 
     def _capture_loop(self) -> None:
         gx = self._gx
+        rotation_buffer = None
         while self._running and self._cam is not None:
             try:
                 raw = self._cam.data_stream[0].get_image(timeout=100)
@@ -156,14 +246,32 @@ class GalaxyCameraDriver:
                 self.frames_skipped += 1
                 continue
 
-            rgb_image = raw.convert("RGB")
-            if rgb_image is None:
-                continue
-            rgb_np = rgb_image.get_numpy_array()
-            if rgb_np is None:
+            raw_np = raw.get_numpy_array()
+            if raw_np is None:
                 continue
 
-            bgr_frame = postprocess_galaxy_frame(rgb_np, rotate_180=self.rotate_180)
+            if raw_np.dtype != np.uint8 and self._uint16_shift is None:
+                # 无法识别高位深位宽时回退至 SDK 转换，避免盲目位移导致亮度范围错误
+                rgb_image = raw.convert("RGB")
+                if rgb_image is None:
+                    continue
+                raw_np = rgb_image.get_numpy_array()
+                if raw_np is None:
+                    continue
+
+            # 缓冲区仅由采集线程持有，不能复用消费者仍在读取的 BGR 帧。
+            if (self.rotate_180 and raw_np.ndim == 2
+                    and self._bayer_cvt_code in _ROTATED_BAYER_CODE
+                    and (rotation_buffer is None or rotation_buffer.shape != raw_np.shape)):
+                rotation_buffer = np.empty(raw_np.shape, dtype=np.uint8)
+
+            bgr_frame = postprocess_galaxy_frame(
+                raw_np,
+                rotation_buffer=rotation_buffer,
+                rotate_180=self.rotate_180,
+                bayer_cvt_code=self._bayer_cvt_code,
+                uint16_shift=self._uint16_shift if self._uint16_shift is not None else 8,
+            )
 
             with self._lock:
                 self._latest_frame = bgr_frame

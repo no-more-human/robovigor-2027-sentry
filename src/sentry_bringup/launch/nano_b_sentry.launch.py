@@ -17,9 +17,22 @@ from pathlib import Path
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch_ros.actions import Node
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
+
+
+def _chassis(context, ser_share):
+    use_lio = IfCondition(LaunchConfiguration("use_point_lio")).evaluate(context)
+    return [IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(str(ser_share / "launch" / "chassis_bridge.launch.py")),
+        launch_arguments={
+            "serial_port": LaunchConfiguration("serial_port"),
+            "params_file": LaunchConfiguration("params_file"),
+            "publish_odom_tf": "false" if use_lio else "true",
+        }.items(),
+    )]
 
 
 def generate_launch_description() -> LaunchDescription:
@@ -34,6 +47,10 @@ def generate_launch_description() -> LaunchDescription:
         [
             DeclareLaunchArgument("robot_color", default_value="red"),
             DeclareLaunchArgument("serial_port", default_value="/dev/rv_chassis"),
+            DeclareLaunchArgument(
+                "params_file", default_value=str(ser_share / "config" / "serial_params.yaml"),
+                description="Chassis bridge parameter file",
+            ),
             DeclareLaunchArgument("enable_mid360", default_value="true"),
             DeclareLaunchArgument("enable_odin", default_value="true"),
             DeclareLaunchArgument("use_point_lio", default_value="true"),
@@ -43,10 +60,7 @@ def generate_launch_description() -> LaunchDescription:
                 ),
                 launch_arguments={"use_sim_time": "false", "rviz": "false", "preview_joints": "false"}.items(),
             ),
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(str(ser_share / "launch" / "chassis_bridge.launch.py")),
-                launch_arguments={"serial_port": LaunchConfiguration("serial_port")}.items(),
-            ),
+            OpaqueFunction(function=_chassis, args=[ser_share]),
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(sens_share / "launch" / "dual_lidar.launch.py")),
                 launch_arguments={
@@ -63,6 +77,7 @@ def generate_launch_description() -> LaunchDescription:
                 launch_arguments={
                     "use_sim_time": "false",
                     "use_point_lio": LaunchConfiguration("use_point_lio"),
+                    "wheel_odom": "true",  # Used only when the chassis bridge owns odom TF.
                     "robot_color": LaunchConfiguration("robot_color"),
                 }.items(),
             ),
