@@ -9,7 +9,7 @@
       <origin xyz="${mounts[name]['xyz']}" rpy="${mounts[name]['rpy']}"/>
     </joint>
   </xacro:macro>
-  <material name="lidar_housing"><color rgba="0.16 0.18 0.20 1"/></material>
+  <material name="lidar_housing"><color rgba="0.13 0.15 0.18 1"/></material>
 
   <link name="odin1_lite_mount_link">
     <visual>
@@ -22,12 +22,12 @@
   <link name="odin1_lite_link"/>
   <xacro:lidar_mount name="odin1_lite_link" parent="odin1_lite_mount_link"/>
 
-  <!-- S 型圆角外壳的显示中心相对安装参考点向上 4.2 mm。 -->
+  <!-- 官方 STEP 已包含安装面偏移。水平扫描模式仅补偿外观倾角。 -->
   <link name="mid360s_link">
     <visual>
-      <origin xyz="0 0 0.0042"/>
+      <origin rpy="-0.83775804 0 0"/>
       <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_mid360s.dae"/></geometry>
-      <material name="lidar_housing"/>
+      <material name="mid_silver"><color rgba="0.72 0.74 0.77 1"/></material>
     </visual>
   </link>
   <xacro:lidar_mount name="mid360s_link"/>

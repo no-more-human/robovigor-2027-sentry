@@ -12,7 +12,7 @@
   <link name="chassis_link">
     <visual>
       <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_chassis.dae"/></geometry>
-      <material name="chassis_gray"><color rgba="0.42 0.46 0.49 1"/></material>
+      <material name="chassis_gray"><color rgba="0.18 0.20 0.23 1"/></material>
     </visual>
     <collision>
       <geometry><box size="0.30 0.30 0.08"/></geometry>
@@ -36,7 +36,11 @@
     <link name="wheel_${n}_link">
       <visual>
         <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_wheel_${n}.dae"/></geometry>
-        <material name="rubber"><color rgba="0.08 0.08 0.08 1"/></material>
+        <material name="hub_${n}"><color rgba="0.81 0.70 0.60 1"/></material>
+      </visual>
+      <visual>
+        <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_wheel_${n}_rollers.dae"/></geometry>
+        <material name="rubber_${n}"><color rgba="0.11 0.12 0.14 1"/></material>
       </visual>
       <collision>
         <origin xyz="${ax * wheel_offset} ${ay * wheel_offset} 0" rpy="0 ${pi/2} ${yaw}"/>

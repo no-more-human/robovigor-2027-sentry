@@ -8,24 +8,15 @@
   <xacro:include filename="$(find sentry_description)/urdf/sentry.urdf.xacro"/>
   <xacro:include filename="$(find sentry_sim)/urdf/gazebo/lidar.xacro"/>
 
-  <xacro:macro name="gazebo_grey" params="link">
-    <gazebo reference="${link}">
-      <material>Gazebo/Grey</material>
-    </gazebo>
-  </xacro:macro>
-
   <!-- fdir1 沿圆柱局部 Z（轮轴）：沿轮轴低摩擦近似全向轮被动滚子自由度，圆周方向保留牵引 -->
   <xacro:macro name="tire_surface" params="n">
     <gazebo reference="wheel_${n}_link">
-      <material>Gazebo/Black</material>
       <mu1>0.001</mu1><mu2>0.9</mu2><fdir1>0 0 1</fdir1>
       <kp>100000</kp><kd>100</kd><minDepth>0.00005</minDepth>
       <maxVel>0.1</maxVel><maxContacts>8</maxContacts>
     </gazebo>
   </xacro:macro>
 
-  <xacro:gazebo_grey link="chassis_link"/>
-  <xacro:gazebo_grey link="gimbal_yaw_link"/>
   <xacro:tire_surface n="1"/>
   <xacro:tire_surface n="2"/>
   <xacro:tire_surface n="3"/>

@@ -1,6 +1,6 @@
 <?xml version='1.0' encoding='utf-8'?>
 <!--
-  Gazebo Classic 模型：引用机器人描述，再添加材质、接触参数和底盘、云台插件。
+  Gazebo Classic 模型：引用机器人描述，沿用 DAE 材质，再添加接触参数和底盘、云台插件。
   RViz 单独预览使用 sentry_description/urdf/sentry.urdf.xacro。
 -->
 <robot name="robovigor_sentry" xmlns:xacro="http://www.ros.org/wiki/xacro">
@@ -8,25 +8,15 @@
   <!-- Mid-360S 和 Odin1 Lite 分别发布点云。 -->
   <xacro:include filename="$(find sentry_sim)/urdf/gazebo/lidar.xacro"/>
 
-  <!-- 所有零件统一灰色，避免 Gazebo 给每个网格随机配色 -->
-  <xacro:macro name="gazebo_grey" params="link">
-    <gazebo reference="${link}">
-      <material>Gazebo/Grey</material>
-    </gazebo>
-  </xacro:macro>
-
   <!-- fdir1 沿圆柱局部 Z（轮轴）：沿轮轴低摩擦近似被动滚子自由度，圆周方向保留牵引。 -->
   <xacro:macro name="tire_surface" params="n">
     <gazebo reference="wheel_${n}_link">
-      <material>Gazebo/Black</material>
       <mu1>0.001</mu1><mu2>0.9</mu2><fdir1>0 0 1</fdir1>
       <kp>100000</kp><kd>100</kd><minDepth>0.00005</minDepth>
       <maxVel>0.1</maxVel><maxContacts>8</maxContacts>
     </gazebo>
   </xacro:macro>
 
-  <xacro:gazebo_grey link="chassis_link"/>
-  <xacro:gazebo_grey link="gimbal_yaw_link"/>
   <xacro:tire_surface n="1"/>
   <xacro:tire_surface n="2"/>
   <xacro:tire_surface n="3"/>

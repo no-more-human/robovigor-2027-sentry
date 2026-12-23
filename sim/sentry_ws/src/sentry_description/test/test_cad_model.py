@@ -39,7 +39,7 @@ def test_gimbal_is_a_separate_articulated_visual():
 
 
 def test_mid360s_visual_envelope_and_shading():
-    """检查壳体的毫米尺寸，同时防止圆角退回逐面着色的方盒。"""
+    """检查官方 STEP 含接头的外廓与底面，同时防止圆角退回逐面着色的方盒。"""
     path = PACKAGE / 'meshes/navigation/sentry_mid360s.dae'
     dae = ET.parse(path)
     mesh = dae.find('.//{*}mesh')
@@ -52,7 +52,8 @@ def test_mid360s_visual_envelope_and_shading():
 
     position = mesh.find("{*}vertices/{*}input[@semantic='POSITION']")
     xyz = coordinates(position.get('source')) * size_scale
-    np.testing.assert_allclose(np.ptp(xyz, axis=0), [.065, .065, .060], atol=1e-6)
+    np.testing.assert_allclose(np.ptp(xyz, axis=0), [.07074, .06489, .060], atol=2e-5)
+    np.testing.assert_allclose(xyz[:, 2].min(), -.0259171, atol=1e-6)
     normal = mesh.find("{*}triangles/{*}input[@semantic='NORMAL']")
     vectors = coordinates(normal.get('source'))
     np.testing.assert_allclose(np.linalg.norm(vectors, axis=1), 1.0, atol=1e-4)
