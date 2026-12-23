@@ -797,8 +797,8 @@ class AutoaimNode(Node):
         state_age_sec: float,
         status_text: str = "",
     ) -> None:
-        """安全停机时刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
-        if not self.monitor.should_push():
+        """安全停机时强制刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
+        if not self.monitor.should_push(force=True):
             return
         nis, rejected = self._tracker_diagnostics()
         self.monitor.render_and_push(
@@ -818,6 +818,7 @@ class AutoaimNode(Node):
             imu_age_ms=self._last_imu_age_sec * 1000.0,
             state_age_ms=state_age_sec * 1000.0,
             status_text=status_text,
+            force=True,
         )
 
     def _direct_capture_loop(self) -> None:
@@ -877,7 +878,7 @@ class AutoaimNode(Node):
                 f"invalid image message: encoding={msg.encoding!r}, "
                 f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
             )
-            if self.monitor.should_push():
+            if self.monitor.should_push(force=True):
                 placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
                 self._render_stop_monitor(
                     placeholder,

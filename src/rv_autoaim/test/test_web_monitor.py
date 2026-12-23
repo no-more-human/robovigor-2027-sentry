@@ -200,5 +200,79 @@ def test_runtime_config_update_without_restart():
             assert body["stream_height"] == 512
             assert body["max_fps"] == 20.0
             assert body["jpeg_quality"] == 60
+
+            # 部分非法载荷应返回 400 且保持原配置不变（原子提交）
+            resp_bad = client.post(
+                "/api/config",
+                json={"stream_width": 320, "stream_height": "bad"},
+            )
+            assert resp_bad.status_code == 400
+            assert monitor.get_stream_config()["stream_width"] == 640
+            assert monitor.get_stream_config()["stream_height"] == 512
+
+            # HTTP API 不允许传 max_fps<=0 取消限频
+            resp_unbounded = client.post("/api/config", json={"max_fps": 0})
+            assert resp_unbounded.status_code == 400
+            assert monitor.get_stream_config()["max_fps"] == 20.0
+    finally:
+        monitor.stop()
+
+
+def test_single_zero_dimension_keeps_original_and_no_upscale():
+    monitor = WebDebugMonitor(enable=True, stream_width=0, stream_height=512, max_fps=0.0)
+    monitor.enable = True
+    try:
+        with monitor._client_lock:
+            monitor._active_clients = 1
+        frame = np.zeros((1024, 1280, 3), dtype=np.uint8)
+
+        # 仅宽为 0，高保留默认 512 -> 保持原图 1280x1024
+        monitor.render_and_push(frame, [])
+        assert _wait_for_seq(monitor, 1, timeout=1.0)
+        img1 = cv2.imdecode(np.frombuffer(monitor._latest_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img1 is not None and img1.shape == (1024, 1280, 3)
+
+        # 仅高为 0，宽为 640 -> 保持原图 1280x1024
+        monitor.update_stream_config(stream_width=640, stream_height=0)
+        monitor.render_and_push(frame, [])
+        assert _wait_for_seq(monitor, 2, timeout=1.0)
+        img2 = cv2.imdecode(np.frombuffer(monitor._latest_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img2 is not None and img2.shape == (1024, 1280, 3)
+
+        # 请求大于源尺寸时不放大
+        monitor.update_stream_config(stream_width=2560, stream_height=2048)
+        monitor.render_and_push(frame, [])
+        assert _wait_for_seq(monitor, 3, timeout=1.0)
+        img3 = cv2.imdecode(np.frombuffer(monitor._latest_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+        assert img3 is not None and img3.shape == (1024, 1280, 3)
+    finally:
+        monitor.stop()
+
+
+def test_force_push_bypasses_rate_limit_and_clears_stale_cache():
+    monitor = WebDebugMonitor(enable=True, stream_width=320, stream_height=256, max_fps=15.0)
+    monitor.enable = True
+    try:
+        with monitor._client_lock:
+            monitor._active_clients = 1
+        frame = np.zeros((512, 640, 3), dtype=np.uint8)
+
+        # 先推一帧普通 FIRE PERMIT
+        monitor.render_and_push(frame, [], fire=1)
+        assert _wait_for_seq(monitor, 1, timeout=1.0)
+        assert not monitor.should_push()
+
+        # 仍在限频窗口内，安全停机 force=True 必须放行并替换缓存
+        assert monitor.should_push(force=True)
+        monitor.render_and_push(frame, [], fire=0, status_text="SAFE STOP", force=True)
+        assert _wait_for_seq(monitor, 2, timeout=1.0)
+        assert monitor._latest_jpeg is not None
+
+        # 无客户端时 force=True 应直接清除过期缓存且不触发编码
+        with monitor._client_lock:
+            monitor._active_clients = 0
+        assert not monitor.should_push(force=True)
+        assert monitor._latest_jpeg is None
+        assert monitor._jpeg_seq == 2
     finally:
         monitor.stop()

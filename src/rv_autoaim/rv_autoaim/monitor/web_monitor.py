@@ -19,6 +19,7 @@
 ================================================================================
 """
 from dataclasses import dataclass
+import math
 import threading
 import time
 from typing import Iterable, Optional, Tuple
@@ -101,28 +102,66 @@ class WebDebugMonitor:
                 "active_clients": self._active_clients,
             }
 
+    @staticmethod
+    def _parse_int_field(value, name: str) -> int:
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be an integer, not bool")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError(f"{name} must be finite")
+        return int(value)
+
+    @staticmethod
+    def _parse_float_field(value, name: str) -> float:
+        if isinstance(value, bool):
+            raise ValueError(f"{name} must be a number, not bool")
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError(f"{name} must be finite")
+        return parsed
+
     def update_stream_config(
         self,
         stream_width: Optional[int] = None,
         stream_height: Optional[int] = None,
         max_fps: Optional[float] = None,
         jpeg_quality: Optional[int] = None,
+        allow_unbounded_fps: bool = True,
     ) -> dict:
-        """运行时实时更新推流参数（免重启节点，下一帧即生效）。"""
+        """运行时原子更新推流参数（先完整校验再一次提交，失败时保持原配置不变）。"""
+        new_width: Optional[int] = None
+        new_height: Optional[int] = None
+        new_fps: Optional[float] = None
+        new_quality: Optional[int] = None
+
+        if stream_width is not None:
+            w = self._parse_int_field(stream_width, "stream_width")
+            new_width = 0 if w <= 0 else int(max(160, min(w, 4096)))
+        if stream_height is not None:
+            h = self._parse_int_field(stream_height, "stream_height")
+            new_height = 0 if h <= 0 else int(max(120, min(h, 4096)))
+        if max_fps is not None:
+            fps = self._parse_float_field(max_fps, "max_fps")
+            if fps <= 0.0:
+                if not allow_unbounded_fps:
+                    raise ValueError("max_fps must be > 0")
+                new_fps = 0.0
+            else:
+                new_fps = float(max(1.0, min(fps, 60.0)))
+        if jpeg_quality is not None:
+            q = self._parse_int_field(jpeg_quality, "jpeg_quality")
+            new_quality = int(max(15, min(q, 95)))
+
         with self._client_lock:
-            if stream_width is not None:
-                w = int(stream_width)
-                self.stream_width = 0 if w <= 0 else int(max(160, min(w, 4096)))
-            if stream_height is not None:
-                h = int(stream_height)
-                self.stream_height = 0 if h <= 0 else int(max(120, min(h, 4096)))
-            if max_fps is not None:
-                fps = float(max_fps)
-                self.max_fps = 0.0 if fps <= 0.0 else float(max(1.0, min(fps, 60.0)))
+            if new_width is not None:
+                self.stream_width = new_width
+            if new_height is not None:
+                self.stream_height = new_height
+            if new_fps is not None:
+                self.max_fps = new_fps
                 self._min_push_interval = (1.0 / self.max_fps) if self.max_fps > 0.0 else 0.0
                 self._last_push_mono = 0.0
-            if jpeg_quality is not None:
-                self.jpeg_quality = int(max(15, min(int(jpeg_quality), 95)))
+            if new_quality is not None:
+                self.jpeg_quality = new_quality
             return {
                 "stream_width": self.stream_width,
                 "stream_height": self.stream_height,
@@ -140,13 +179,27 @@ class WebDebugMonitor:
     def has_clients(self) -> bool:
         return self.enable and self.active_clients > 0
 
-    def should_push(self, now_mono: Optional[float] = None) -> bool:
-        """快速判断当前帧是否需要投递给网页监控（无客户端或未到限频间隔时直接短路）。"""
+    def _clear_cached_frame(self) -> None:
+        with self._slot_cond:
+            self._pending_task = None
+        with self._jpeg_cond:
+            self._latest_jpeg = None
+
+    def should_push(self, now_mono: Optional[float] = None, force: bool = False) -> bool:
+        """快速判断当前帧是否需要投递给网页监控。
+
+        - 普通帧：无客户端或未到限频间隔时直接短路；
+        - 强制帧（如安全停机 HUD）：有客户端时绕过限频立即放行，无客户端时清除缓存防止新连接看到旧状态。
+        """
         if not self.enable:
             return False
         with self._client_lock:
             if self._active_clients <= 0:
+                if force:
+                    self._clear_cached_frame()
                 return False
+            if force:
+                return True
             if self._min_push_interval > 0.0:
                 now = time.perf_counter() if now_mono is None else float(now_mono)
                 if self._last_push_mono > 0.0 and (now - self._last_push_mono) < self._min_push_interval:
@@ -217,7 +270,8 @@ class WebDebugMonitor:
               <img src="/video_feed" alt="Live MJPEG Stream"/>
               <script>
                 function renderState(cfg) {
-                  const resKey = cfg.stream_width + "x" + cfg.stream_height;
+                  const isOrig = cfg.stream_width === 0 || cfg.stream_height === 0;
+                  const resKey = isOrig ? "0x0" : (cfg.stream_width + "x" + cfg.stream_height);
                   document.querySelectorAll("button[data-res]").forEach(b => {
                     b.classList.toggle("active", b.dataset.res === resKey);
                   });
@@ -227,7 +281,7 @@ class WebDebugMonitor:
                   document.querySelectorAll("button[data-q]").forEach(b => {
                     b.classList.toggle("active", Number(b.dataset.q) === Number(cfg.jpeg_quality));
                   });
-                  const resText = (cfg.stream_width === 0 && cfg.stream_height === 0)
+                  const resText = isOrig
                     ? "原图" : (cfg.stream_width + "x" + cfg.stream_height);
                   document.getElementById("cfgStatus").textContent =
                     "当前: " + resText + " | " + cfg.max_fps + "fps | Q" + cfg.jpeg_quality;
@@ -265,6 +319,7 @@ class WebDebugMonitor:
                         stream_height=data.get("stream_height"),
                         max_fps=data.get("max_fps"),
                         jpeg_quality=data.get("jpeg_quality"),
+                        allow_unbounded_fps=False,
                     )
                 except (TypeError, ValueError):
                     return jsonify({"error": "invalid config parameters"}), 400
@@ -338,15 +393,10 @@ class WebDebugMonitor:
     ) -> Tuple[int, int]:
         if src_w <= 0 or src_h <= 0:
             return src_w, src_h
-        if target_w > 0 and target_h > 0:
-            return target_w, target_h
-        if target_w > 0:
-            dst_h = max(1, int(round(src_h * (target_w / float(src_w)))))
-            return target_w, dst_h
-        if target_h > 0:
-            dst_w = max(1, int(round(src_w * (target_h / float(src_h)))))
-            return dst_w, target_h
-        return src_w, src_h
+        # 任一维配置为 0 时保持原图分辨率；缩放时不允许放大超过源尺寸
+        if target_w <= 0 or target_h <= 0:
+            return src_w, src_h
+        return min(src_w, target_w), min(src_h, target_h)
 
     def _render_and_encode(self, task: _RenderTask) -> Optional[bytes]:
         with self._client_lock:
@@ -491,17 +541,25 @@ class WebDebugMonitor:
         imu_age_ms: float = 0.0,
         state_age_ms: float = 0.0,
         status_text: str = "",
+        force: bool = False,
     ) -> Optional[np.ndarray]:
-        """非阻塞投递最新帧与 HUD 元数据至后台编码线程；无客户端或限频窗口内零开销返回。"""
+        """非阻塞投递最新帧与 HUD 元数据至后台编码线程。
+
+        无客户端或普通帧处于限频窗口内时零开销返回；`force=True`（如安全停机 HUD）
+        绕过限频立即投递覆盖旧待编码任务，无客户端时清除历史缓存帧。
+        """
         if not self.enable:
             return None
 
         now = time.perf_counter()
         with self._client_lock:
             if self._active_clients <= 0:
+                if force:
+                    self._clear_cached_frame()
                 return None
             if (
-                self._min_push_interval > 0.0
+                not force
+                and self._min_push_interval > 0.0
                 and self._last_push_mono > 0.0
                 and (now - self._last_push_mono) < self._min_push_interval
             ):
