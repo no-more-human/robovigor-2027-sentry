@@ -115,11 +115,18 @@ class ArmorPoseSolver:
         small_armor_width_m: float = 0.135,
         small_armor_height_m: float = 0.055,
         expected_armor_pitch_rad: float = 0.261799,  # 15 deg
+        enable_yaw_1dof_refinement: bool = True,
+        yaw_refinement_min_distance_m: float = 3.0,
     ) -> None:
         self.camera_matrix = np.asarray(camera_matrix, dtype=np.float64).reshape(3, 3)
         self.dist_coeffs = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1, 1)
         self.cam_in_gimbal_flu_m = np.asarray(cam_in_gimbal_flu_m, dtype=np.float64).reshape(3)
-        self.expected_nz = math.sin(float(expected_armor_pitch_rad))
+        self.expected_armor_pitch_rad = float(expected_armor_pitch_rad)
+        self.expected_nz = math.sin(self.expected_armor_pitch_rad)
+        self._cos_expected_pitch = math.cos(self.expected_armor_pitch_rad)
+        self._sin_expected_pitch = self.expected_nz
+        self.enable_yaw_1dof_refinement = bool(enable_yaw_1dof_refinement)
+        self.yaw_refinement_min_distance_m = max(0.0, float(yaw_refinement_min_distance_m))
 
         hw = 0.5 * float(small_armor_width_m)
         hh = 0.5 * float(small_armor_height_m)
@@ -141,6 +148,9 @@ class ArmorPoseSolver:
         cam_in_gimbal_flu_m: Sequence[float] = (0.095, 0.0, -0.055),
         small_armor_width_m: float = 0.135,
         small_armor_height_m: float = 0.055,
+        expected_armor_pitch_rad: float = 0.261799,
+        enable_yaw_1dof_refinement: bool = True,
+        yaw_refinement_min_distance_m: float = 3.0,
     ) -> "ArmorPoseSolver":
         """直接从 rv_camera/config/sentry_camera.yaml 读取内参矩阵 K 与畸变 D。"""
         raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
@@ -153,6 +163,188 @@ class ArmorPoseSolver:
             cam_in_gimbal_flu_m=cam_in_gimbal_flu_m,
             small_armor_width_m=small_armor_width_m,
             small_armor_height_m=small_armor_height_m,
+            expected_armor_pitch_rad=expected_armor_pitch_rad,
+            enable_yaw_1dof_refinement=enable_yaw_1dof_refinement,
+            yaw_refinement_min_distance_m=yaw_refinement_min_distance_m,
+        )
+
+    def _build_armor_rot_world(self, yaw_world_rad: float) -> np.ndarray:
+        """
+        根据世界系装甲板外法线航向角 yaw 与固定仰倾角 (+15°)、零横滚 (0°)，
+        构造 R_world_from_obj (3x3, det=+1)。
+        列向量依次对应 obj 系的 +X(TL->TR 水平向右), +Y(TL->BL 向下), +Z(-n_world 朝板内)。
+        """
+        cy = math.cos(yaw_world_rad)
+        sy = math.sin(yaw_world_rad)
+        cp = self._cos_expected_pitch
+        sp = self._sin_expected_pitch
+        return np.array(
+            [
+                [-sy, sp * cy, -cp * cy],
+                [cy, sp * sy, -cp * sy],
+                [0.0, -cp, -sp],
+            ],
+            dtype=np.float64,
+        )
+
+    def _compute_yaw_prior_penalty(
+        self,
+        armor_yaw_rad: float,
+        yaw_prior_rad: Optional[float],
+        yaw_prior_period_rad: float,
+        yaw_prior_weight: float,
+    ) -> float:
+        if yaw_prior_rad is None or yaw_prior_weight <= 0.0:
+            return 0.0
+        diff = armor_yaw_rad - float(yaw_prior_rad)
+        if yaw_prior_period_rad > 1e-6:
+            half = 0.5 * float(yaw_prior_period_rad)
+            diff = (diff + half) % float(yaw_prior_period_rad) - half
+        else:
+            diff = wrap_pi(diff)
+        return float(yaw_prior_weight) * abs(float(diff))
+
+    def _refine_yaw_1dof(
+        self,
+        img_pts: np.ndarray,
+        t_opt: np.ndarray,
+        r_world_from_opt: np.ndarray,
+        init_pose: ArmorPose3D,
+        yaw_prior_rad: Optional[float],
+        yaw_prior_period_rad: float,
+        yaw_prior_weight: float,
+    ) -> ArmorPose3D:
+        """
+        中远距离 1-DoF 重投影精修（借鉴 sp_vision_25 optimize_yaw）：
+        保持 IPPE 平移初值 t_opt 不变，施加地面装甲板固定仰倾 (+15°) 与零横滚约束，
+        在可见航向区间内用粗网格多谷定位 + 黄金分割搜索最小化四角点重投影误差，
+        有效抑制共面四点 PnP 远距离姿态翻转与法向角抖动。
+        """
+        r_opt_from_world = r_world_from_opt.T
+        v_cam_to_armor_world = r_world_from_opt @ t_opt
+        horiz_norm = math.hypot(float(v_cam_to_armor_world[0]), float(v_cam_to_armor_world[1]))
+        if horiz_norm > 1e-4:
+            # 从装甲板指向相机的水平方向即“正对相机”的参考航向角
+            view_yaw = math.atan2(-float(v_cam_to_armor_world[1]), -float(v_cam_to_armor_world[0]))
+        else:
+            view_yaw = init_pose.armor_yaw_world_rad
+
+        # 一次性去畸变至归一化相机平面，避免在迭代循环内反复调用 cv2.projectPoints
+        img_pts_norm = cv2.undistortPoints(
+            img_pts.reshape(4, 1, 2), self.camera_matrix, self.dist_coeffs
+        ).reshape(4, 2)
+        focal_xy = np.array(
+            [float(self.camera_matrix[0, 0]), float(self.camera_matrix[1, 1])],
+            dtype=np.float64,
+        )
+
+        def reproj_rms_norm_px(yaw_rad: float) -> float:
+            r_opt_obj = r_opt_from_world @ self._build_armor_rot_world(yaw_rad)
+            # 外法线在相机光学系的 Z 分量需 < 0（朝向相机）
+            if -float(r_opt_obj[2, 2]) >= -1e-4:
+                return float("inf")
+            pts_opt = self.object_points_m @ r_opt_obj.T + t_opt
+            if np.any(pts_opt[:, 2] <= 0.05):
+                return float("inf")
+            proj_norm = pts_opt[:, :2] / pts_opt[:, 2:3]
+            diff_px = (proj_norm - img_pts_norm) * focal_xy
+            return math.sqrt(float(np.mean(np.sum(diff_px * diff_px, axis=1))))
+
+        # 1. 粗网格扫描可见区间 [-71.6°, +71.6°]，防止双谷（共面镜像解）被单一区间搜索漏掉
+        half_span = 1.25  # ~71.6 deg
+        num_grid = 29
+        grid_yaws = np.linspace(view_yaw - half_span, view_yaw + half_span, num_grid)
+        grid_step = float(grid_yaws[1] - grid_yaws[0])
+        grid_errs = np.array([reproj_rms_norm_px(float(y)) for y in grid_yaws], dtype=np.float64)
+
+        if not np.any(np.isfinite(grid_errs)):
+            return init_pose
+
+        # 收集所有局部极小值（及全局最小）作为黄金分割候选区间
+        candidate_indices = []
+        for i in range(num_grid):
+            if not math.isfinite(float(grid_errs[i])):
+                continue
+            left_ok = (i == 0) or (grid_errs[i] <= grid_errs[i - 1])
+            right_ok = (i == num_grid - 1) or (grid_errs[i] <= grid_errs[i + 1])
+            if left_ok and right_ok:
+                candidate_indices.append(i)
+        if not candidate_indices:
+            candidate_indices.append(int(np.argmin(grid_errs)))
+
+        # 2. 对每个局部极小值所在的窄区间做黄金分割搜索，求无偏几何最优 yaw
+        inv_phi = 0.6180339887498949
+        inv_phi2 = 1.0 - inv_phi
+        best_yaw: Optional[float] = None
+        best_cost = float("inf")
+
+        for idx in candidate_indices:
+            a = float(grid_yaws[idx]) - grid_step
+            b = float(grid_yaws[idx]) + grid_step
+            c = a + inv_phi2 * (b - a)
+            d = a + inv_phi * (b - a)
+            fc = reproj_rms_norm_px(c)
+            fd = reproj_rms_norm_px(d)
+
+            for _ in range(14):
+                if fc < fd:
+                    b = d
+                    d = c
+                    fd = fc
+                    c = a + inv_phi2 * (b - a)
+                    fc = reproj_rms_norm_px(c)
+                else:
+                    a = c
+                    c = d
+                    fc = fd
+                    d = a + inv_phi * (b - a)
+                    fd = reproj_rms_norm_px(d)
+
+            yaw_star = 0.5 * (a + b)
+            err_star = reproj_rms_norm_px(yaw_star)
+            if not math.isfinite(err_star):
+                continue
+
+            # 用重投影误差 + 可选时序相位先验在多个候选谷之间消歧
+            yaw_wrapped = wrap_pi(yaw_star)
+            cost = err_star + self._compute_yaw_prior_penalty(
+                yaw_wrapped, yaw_prior_rad, yaw_prior_period_rad, yaw_prior_weight
+            )
+            if cost < best_cost:
+                best_cost = cost
+                best_yaw = yaw_wrapped
+
+        if best_yaw is None:
+            return init_pose
+
+        # 3. 用完整畸变模型复算精确重投影 RMS，并做异常斜坡/离群保护
+        r_world_obj = self._build_armor_rot_world(best_yaw)
+        r_opt_obj = r_opt_from_world @ r_world_obj
+        rvec_refined, _ = cv2.Rodrigues(r_opt_obj)
+        proj_2d, _ = cv2.projectPoints(
+            self.object_points_m,
+            rvec_refined,
+            t_opt.reshape(3, 1),
+            self.camera_matrix,
+            self.dist_coeffs,
+        )
+        diff_px = proj_2d.reshape(4, 2) - img_pts
+        reproj_exact_px = math.sqrt(float(np.mean(np.sum(diff_px * diff_px, axis=1))))
+
+        # 若敌车处于极陡斜坡或角点严重畸变导致 1-DoF 模型误差异常偏大，则回退 6-DoF IPPE
+        max_acceptable_reproj = max(3.5, init_pose.reproj_error_px * 2.5 + 2.0)
+        if not math.isfinite(reproj_exact_px) or reproj_exact_px > max_acceptable_reproj:
+            return init_pose
+
+        n_world = -r_world_obj[:, 2]
+        n_world /= max(float(np.linalg.norm(n_world)), 1e-9)
+        return ArmorPose3D(
+            pos_cam_opt_m=init_pose.pos_cam_opt_m,
+            pos_world_m=init_pose.pos_world_m,
+            normal_world=n_world,
+            armor_yaw_world_rad=best_yaw,
+            distance_m=init_pose.distance_m,
+            reproj_error_px=reproj_exact_px,
         )
 
     def solve(
@@ -223,15 +415,9 @@ class ArmorPoseSolver:
             pitch_prior_penalty = abs(float(n_world[2]) - self.expected_nz) * 4.0
             armor_yaw = math.atan2(float(n_world[1]), float(n_world[0]))
 
-            yaw_prior_penalty = 0.0
-            if yaw_prior_rad is not None and yaw_prior_weight > 0.0:
-                diff = armor_yaw - float(yaw_prior_rad)
-                if yaw_prior_period_rad > 1e-6:
-                    half = 0.5 * float(yaw_prior_period_rad)
-                    diff = (diff + half) % float(yaw_prior_period_rad) - half
-                else:
-                    diff = wrap_pi(diff)
-                yaw_prior_penalty = float(yaw_prior_weight) * abs(float(diff))
+            yaw_prior_penalty = self._compute_yaw_prior_penalty(
+                armor_yaw, yaw_prior_rad, yaw_prior_period_rad, yaw_prior_weight
+            )
 
             cost = reproj + pitch_prior_penalty + yaw_prior_penalty
 
@@ -247,6 +433,21 @@ class ArmorPoseSolver:
                     distance_m=float(np.linalg.norm(t_opt)),
                     reproj_error_px=reproj,
                 )
+
+        if (
+            best_pose is not None
+            and self.enable_yaw_1dof_refinement
+            and best_pose.distance_m >= self.yaw_refinement_min_distance_m
+        ):
+            best_pose = self._refine_yaw_1dof(
+                img_pts=img_pts,
+                t_opt=best_pose.pos_cam_opt_m,
+                r_world_from_opt=r_world_from_opt,
+                init_pose=best_pose,
+                yaw_prior_rad=yaw_prior_rad,
+                yaw_prior_period_rad=yaw_prior_period_rad,
+                yaw_prior_weight=yaw_prior_weight,
+            )
 
         return best_pose
 

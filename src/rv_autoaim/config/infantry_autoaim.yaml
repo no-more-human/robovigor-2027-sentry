@@ -31,6 +31,8 @@ autoaim_node:
       small_armor_width_m: 0.135
       small_armor_height_m: 0.055
       armor_pitch_rad: 0.261799
+      enable_yaw_1dof_refinement: true
+      yaw_refinement_min_distance_m: 3.0
       camera_matrix: [1296.9322, 0.0, 654.7218, 0.0, 1298.5305, 528.8965, 0.0, 0.0, 1.0]
       dist_coeffs: [-0.20302, 0.097617, 0.000197, 0.000394, 0.123319]
       cam_in_gimbal_flu_m: [0.095, 0.000, -0.055]

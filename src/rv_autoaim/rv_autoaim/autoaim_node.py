@@ -143,6 +143,8 @@ class AutoaimNode(Node):
         self.declare_parameter("geometry.small_armor_width_m", 0.135)
         self.declare_parameter("geometry.small_armor_height_m", 0.055)
         self.declare_parameter("geometry.armor_pitch_rad", 0.261799)
+        self.declare_parameter("geometry.enable_yaw_1dof_refinement", True)
+        self.declare_parameter("geometry.yaw_refinement_min_distance_m", 3.0)
         self.declare_parameter(
             "geometry.camera_matrix",
             [1666.67, 0.0, 640.0, 0.0, 1666.67, 512.0, 0.0, 0.0, 1.0],
@@ -273,6 +275,12 @@ class AutoaimNode(Node):
             small_armor_width_m=armor_w,
             small_armor_height_m=armor_h,
             expected_armor_pitch_rad=armor_pitch,
+            enable_yaw_1dof_refinement=bool(
+                self.get_parameter("geometry.enable_yaw_1dof_refinement").value
+            ),
+            yaw_refinement_min_distance_m=float(
+                self.get_parameter("geometry.yaw_refinement_min_distance_m").value
+            ),
         )
 
         max_lost = float(self.get_parameter("tracker.max_lost_sec").value)
