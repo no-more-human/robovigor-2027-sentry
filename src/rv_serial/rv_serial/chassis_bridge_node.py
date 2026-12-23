@@ -113,6 +113,7 @@ class ChassisBridgeNode(Node):
         self._unpacker = FrameUnpacker()
         self._tx_seq = 0
         self._tx_timeout_count = 0
+        self._conn_gen = 0
         # 自转默认开启：上电即按 spin_gear_default 转，行为树可随时覆盖
         self._spin_gear = int(self.get_parameter("spin_gear_default").value) & 0xFF
         self._last_cmd_mono = 0.0
@@ -170,6 +171,7 @@ class ChassisBridgeNode(Node):
                 self._serial = ser
                 self._serial_ready = True
                 self._tx_timeout_count = 0
+                self._conn_gen += 1
                 # 重连后清除急停已发标志，确保断线期间被丢弃的超时急停包能被看门狗补发
                 self._watchdog_stopped = False
                 self.get_logger().info(f"Connected to chassis serial: {self.serial_port_path}")
@@ -233,16 +235,24 @@ class ChassisBridgeNode(Node):
         if self._shutting_down or last_cmd_mono <= 0.0:
             return
         if (time.monotonic() - last_cmd_mono) > self.cmd_timeout_sec and not self._watchdog_stopped:
-            sent = self._send_chassis_cmd(vx=0.0, vy=0.0, wz=0.0, spin_gear=0)
-            if sent and self._last_cmd_mono == last_cmd_mono:
-                self._watchdog_stopped = True
+            self._send_chassis_cmd(
+                vx=0.0, vy=0.0, wz=0.0, spin_gear=0, watchdog_cmd_mono=last_cmd_mono
+            )
 
-    def _send_chassis_cmd(self, vx: float, vy: float, wz: float, spin_gear: int) -> bool:
+    def _send_chassis_cmd(
+        self,
+        vx: float,
+        vy: float,
+        wz: float,
+        spin_gear: int,
+        watchdog_cmd_mono: float | None = None,
+    ) -> bool:
         if not self._serial_ready:
             return False
         with self._tx_lock:
             if not self._serial_ready or self._serial is None:
                 return False
+            conn_gen = self._conn_gen
             seq = self._tx_seq
             self._tx_seq = (self._tx_seq + 1) & 0xFF
             payload = ChassisCmdPayload(
@@ -258,6 +268,12 @@ class ChassisBridgeNode(Node):
                 if written != len(pkt):
                     raise SerialTimeoutException(f"Partial chassis TX write: {written}/{len(pkt)} bytes")
                 self._tx_timeout_count = 0
+                if (
+                    watchdog_cmd_mono is not None
+                    and self._conn_gen == conn_gen
+                    and self._last_cmd_mono == watchdog_cmd_mono
+                ):
+                    self._watchdog_stopped = True
                 return True
             except SerialTimeoutException as exc:
                 self._tx_timeout_count += 1
