@@ -20,6 +20,8 @@
 """
 from dataclasses import dataclass
 import math
+import select
+import socket
 import threading
 import time
 from typing import Iterable, Optional, Tuple
@@ -49,6 +51,7 @@ class _RenderTask:
     state_age_ms: float
     status_text: str
     generation: int = 0
+    is_stop_frame: bool = False
 
 
 class WebDebugMonitor:
@@ -82,9 +85,12 @@ class WebDebugMonitor:
 
         self._jpeg_cond = threading.Condition()
         self._latest_jpeg: Optional[bytes] = None
+        self._latest_is_stop_frame = False
         self._jpeg_seq = 0
         self._cache_generation = 0
         self._has_cached_or_inflight = False
+        self._inflight_is_stop_frame = False
+        self._completed_tasks = 0
 
         self._stop_event = threading.Event()
         self._app = None
@@ -190,6 +196,25 @@ class WebDebugMonitor:
                     return
                 self._cache_generation += 1
                 self._latest_jpeg = None
+                self._latest_is_stop_frame = False
+                self._has_cached_or_inflight = False
+
+    def _clear_non_diagnostic_cache(self) -> None:
+        """最后一位观众断开时清除普通画面缓存与在途普通任务，但保留停机诊断图。"""
+        with self._slot_cond:
+            pending_is_stop = (
+                self._pending_task is not None and self._pending_task.is_stop_frame
+            )
+            if not pending_is_stop:
+                self._pending_task = None
+            with self._jpeg_cond:
+                if pending_is_stop or self._inflight_is_stop_frame or self._latest_is_stop_frame:
+                    return
+                if not self._has_cached_or_inflight and self._latest_jpeg is None:
+                    return
+                self._cache_generation += 1
+                self._latest_jpeg = None
+                self._latest_is_stop_frame = False
                 self._has_cached_or_inflight = False
 
     def should_push(
@@ -197,18 +222,22 @@ class WebDebugMonitor:
         now_mono: Optional[float] = None,
         force: bool = False,
         clear_if_no_clients: bool = False,
+        cache_when_idle: bool = False,
     ) -> bool:
         """快速判断当前帧是否需要投递给网页监控。
 
         - 普通帧：无客户端或未到限频间隔时直接短路；
         - 状态切换强制帧（``force=True``）：有客户端时绕过限频立即放行；
-        - 停机等场景（``force=True`` 或 ``clear_if_no_clients=True``）：无客户端时清除缓存并使在途任务失效。
+        - 停机诊断首帧（``cache_when_idle=True``）：即使无客户端也允许编码 1 帧供事后接入排查；
+        - 停机恢复等清理（``clear_if_no_clients=True``）：无客户端时清除旧缓存并使在途任务失效。
         """
         if not self.enable:
             return False
         with self._client_lock:
             if self._active_clients <= 0:
-                if force or clear_if_no_clients:
+                if cache_when_idle:
+                    return True
+                if clear_if_no_clients:
                     self._clear_cached_frame()
                 return False
             if force:
@@ -341,8 +370,9 @@ class WebDebugMonitor:
 
         @app.route("/video_feed")
         def video_feed():
+            client_sock = request.environ.get("werkzeug.socket")
             return Response(
-                self._stream_generator(),
+                self._stream_generator(client_sock=client_sock),
                 mimetype="multipart/x-mixed-replace; boundary=frame",
             )
 
@@ -380,25 +410,78 @@ class WebDebugMonitor:
         if self._worker_thread is not None and self._worker_thread.is_alive():
             self._worker_thread.join(timeout=0.5)
 
-    def _stream_generator(self):
+    @staticmethod
+    def _is_client_disconnected(client_sock) -> bool:
+        """非阻塞探测底层 TCP socket 是否已收到对端关闭（EOF/RST）。"""
+        if client_sock is None or not isinstance(client_sock, socket.socket):
+            return False
+        try:
+            readable, _, _ = select.select([client_sock], [], [], 0.0)
+            if readable:
+                peeked = client_sock.recv(1, socket.MSG_PEEK)
+                if peeked == b"":
+                    return True
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _format_mjpeg_part(jpg: bytes) -> bytes:
+        header = (
+            f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
+        ).encode("ascii")
+        return header + jpg + b"\r\n"
+
+    def _stream_generator(
+        self,
+        keepalive_interval_sec: float = 1.0,
+        client_sock=None,
+    ):
         with self._client_lock:
             self._active_clients += 1
         last_seq = -1
+        last_yield_mono = time.perf_counter()
+        wait_timeout = (
+            min(0.2, keepalive_interval_sec) if keepalive_interval_sec > 0.0 else 0.2
+        )
         try:
             while not self._stop_event.is_set():
+                if self._is_client_disconnected(client_sock):
+                    break
+                jpg: Optional[bytes] = None
+                send_keepalive = False
                 with self._jpeg_cond:
                     if self._latest_jpeg is None or self._jpeg_seq == last_seq:
-                        self._jpeg_cond.wait(timeout=0.2)
+                        self._jpeg_cond.wait(timeout=wait_timeout)
                     if self._stop_event.is_set():
                         break
-                    if self._latest_jpeg is None or self._jpeg_seq == last_seq:
-                        continue
-                    jpg = self._latest_jpeg
-                    last_seq = self._jpeg_seq
-                yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n"
+                    if self._latest_jpeg is not None and self._jpeg_seq != last_seq:
+                        jpg = self._latest_jpeg
+                        last_seq = self._jpeg_seq
+                    elif keepalive_interval_sec > 0.0 and (
+                        time.perf_counter() - last_yield_mono
+                    ) >= keepalive_interval_sec:
+                        jpg = self._latest_jpeg
+                        send_keepalive = True
+
+                if self._is_client_disconnected(client_sock):
+                    break
+                if jpg is not None:
+                    yield self._format_mjpeg_part(jpg)
+                    last_yield_mono = time.perf_counter()
+                elif send_keepalive:
+                    # 尚无任何 JPEG 帧时发送合法 RFC 2046 preamble 空行，触发 WSGI 写检测断开
+                    yield b"\r\n"
+                    last_yield_mono = time.perf_counter()
         finally:
             with self._client_lock:
                 self._active_clients = max(0, self._active_clients - 1)
+                if self._active_clients == 0:
+                    self._clear_non_diagnostic_cache()
 
     @staticmethod
     def _compute_target_size(
@@ -520,24 +603,29 @@ class WebDebugMonitor:
                     break
                 task = self._pending_task
                 self._pending_task = None
+                if task is not None:
+                    with self._jpeg_cond:
+                        self._inflight_is_stop_frame = task.is_stop_frame
 
             if task is None:
                 continue
 
+            jpg: Optional[bytes] = None
             try:
                 jpg = self._render_and_encode(task)
             except Exception:
                 # 后台调试推流绝不允许抛出未捕获异常影响自瞄进程
-                continue
+                jpg = None
 
-            if jpg is not None:
-                with self._jpeg_cond:
-                    # 拒绝缓存清理前启动的旧代次在途任务，防止覆盖已清理的停机状态
-                    if task.generation != self._cache_generation:
-                        continue
+            with self._jpeg_cond:
+                self._inflight_is_stop_frame = False
+                self._completed_tasks += 1
+                # 拒绝缓存清理前启动的旧代次在途任务，防止覆盖已清理的停机状态
+                if jpg is not None and task.generation == self._cache_generation:
                     self._latest_jpeg = jpg
+                    self._latest_is_stop_frame = task.is_stop_frame
                     self._jpeg_seq += 1
-                    self._jpeg_cond.notify_all()
+                self._jpeg_cond.notify_all()
 
     def render_and_push(
         self,
@@ -559,11 +647,15 @@ class WebDebugMonitor:
         status_text: str = "",
         force: bool = False,
         clear_if_no_clients: bool = False,
+        cache_when_idle: bool = False,
+        is_stop_frame: bool = False,
     ) -> Optional[np.ndarray]:
         """非阻塞投递最新帧与 HUD 元数据至后台编码线程。
 
-        无客户端或普通帧处于限频窗口内时零开销返回；`force=True`（如安全停机状态切换）
-        绕过限频立即投递覆盖旧待编码任务，无客户端时清除历史缓存帧并使在途任务失效。
+        - 普通帧在无客户端或限频窗口内零开销返回；
+        - ``force=True``（状态切换帧）绕过限频并递增代次作废旧在途任务；
+        - ``cache_when_idle=True`` 允许无客户端时缓存停机诊断首帧供事后接入排查；
+        - ``clear_if_no_clients=True`` 在无客户端时清除过时缓存并使在途任务失效。
         """
         if not self.enable:
             return None
@@ -571,30 +663,38 @@ class WebDebugMonitor:
         now = time.perf_counter()
         with self._client_lock:
             if self._active_clients <= 0:
-                if force or clear_if_no_clients:
-                    self._clear_cached_frame()
-                return None
-            if (
-                not force
-                and self._min_push_interval > 0.0
-                and self._last_push_mono > 0.0
-                and (now - self._last_push_mono) < self._min_push_interval
-            ):
-                return None
-            self._last_push_mono = now
-
-        # 若外部未调用 start() 但仍直接测试 render_and_push，延迟启动后台编码线程
-        if self._worker_thread is None or not self._worker_thread.is_alive():
-            if not self._stop_event.is_set():
-                self._worker_thread = threading.Thread(
-                    target=self._encode_loop,
-                    name="web_monitor_encoder",
-                    daemon=True,
-                )
-                self._worker_thread.start()
+                if not cache_when_idle:
+                    if clear_if_no_clients:
+                        self._clear_cached_frame()
+                    return None
+                self._last_push_mono = now
+            else:
+                if (
+                    not force
+                    and self._min_push_interval > 0.0
+                    and self._last_push_mono > 0.0
+                    and (now - self._last_push_mono) < self._min_push_interval
+                ):
+                    return None
+                self._last_push_mono = now
 
         with self._slot_cond:
+            # 若外部未调用 start() 但仍直接测试 render_and_push，在锁内延迟启动后台编码线程
+            if self._worker_thread is None or not self._worker_thread.is_alive():
+                if not self._stop_event.is_set():
+                    self._worker_thread = threading.Thread(
+                        target=self._encode_loop,
+                        name="web_monitor_encoder",
+                        daemon=True,
+                    )
+                    self._worker_thread.start()
+
             with self._jpeg_cond:
+                if force or is_stop_frame:
+                    # 状态切换强制帧递增代次，防止旧在途 FIRE PERMIT 编码完反过来覆写停机状态
+                    self._cache_generation += 1
+                    self._latest_jpeg = None
+                    self._latest_is_stop_frame = False
                 generation = self._cache_generation
                 self._has_cached_or_inflight = True
             self._pending_task = _RenderTask(
@@ -615,6 +715,7 @@ class WebDebugMonitor:
                 state_age_ms=state_age_ms,
                 status_text=status_text,
                 generation=generation,
+                is_stop_frame=bool(is_stop_frame),
             )
             self._slot_cond.notify()
         return None

@@ -799,12 +799,14 @@ class AutoaimNode(Node):
         detections,
         state_age_sec: float,
         status_text: str = "",
+        state_changed: Optional[bool] = None,
     ) -> None:
-        """安全停机时刷新 HUD：状态变化时强制刷新，持续停机稳态遵守 max_fps 限频。"""
+        """安全停机时刷新 HUD：状态变化时强制刷新（无客户端也缓存 1 帧诊断图），稳态遵守 max_fps。"""
         stop_key = status_text or "SAFE_STOP"
-        state_changed = self._monitor_stop_state != stop_key
+        if state_changed is None:
+            state_changed = self._monitor_stop_state != stop_key
         self._monitor_stop_state = stop_key
-        if not self.monitor.should_push(force=state_changed, clear_if_no_clients=True):
+        if not self.monitor.should_push(force=state_changed, cache_when_idle=state_changed):
             return
         nis, rejected = self._tracker_diagnostics()
         self.monitor.render_and_push(
@@ -825,7 +827,8 @@ class AutoaimNode(Node):
             state_age_ms=state_age_sec * 1000.0,
             status_text=status_text,
             force=state_changed,
-            clear_if_no_clients=True,
+            cache_when_idle=state_changed,
+            is_stop_frame=True,
         )
 
     def _direct_capture_loop(self) -> None:
@@ -887,13 +890,14 @@ class AutoaimNode(Node):
             )
             stop_status = f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})"
             state_changed = self._monitor_stop_state != stop_status
-            if self.monitor.should_push(force=state_changed, clear_if_no_clients=True):
+            if self.monitor.should_push(force=state_changed, cache_when_idle=state_changed):
                 placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
                 self._render_stop_monitor(
                     placeholder,
                     [],
                     self._estimate_state_age_sec(image_stamp_sec),
                     status_text=stop_status,
+                    state_changed=state_changed,
                 )
             else:
                 self._monitor_stop_state = stop_status
@@ -1132,10 +1136,13 @@ class AutoaimNode(Node):
                 )
         self._target_pub.publish(tgt_msg)
 
-        # 3. 可选渲染 Web Monitor 调试流（从停机恢复正常时强制刷新，其余遵守 max_fps 限频）
+        # 3. 可选渲染 Web Monitor 调试流（从停机恢复正常时强制刷新，无客户端时清除旧停机缓存）
         recovered_from_stop = self._monitor_stop_state is not None
         self._monitor_stop_state = None
-        if self.monitor.should_push(force=recovered_from_stop):
+        if self.monitor.should_push(
+            force=recovered_from_stop,
+            clear_if_no_clients=recovered_from_stop,
+        ):
             c_px = (
                 self.pose_solver.project_world_point_to_pixel(center_world, imu_quat)
                 if out.tracking
@@ -1164,6 +1171,7 @@ class AutoaimNode(Node):
                 imu_age_ms=self._last_imu_age_sec * 1000.0,
                 state_age_ms=self._last_state_age_sec * 1000.0,
                 force=recovered_from_stop,
+                clear_if_no_clients=recovered_from_stop,
             )
 
 
