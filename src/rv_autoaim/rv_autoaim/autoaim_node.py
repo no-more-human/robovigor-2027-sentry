@@ -104,6 +104,8 @@ def _resolve_resource_path(raw_path: str) -> str:
 class AutoaimNode(Node):
     """串联检测 -> IPPE PnP -> 世界系变换 -> 3D EKF -> 空气阻力弹道 -> 动态火控的 ROS 2 主节点。"""
 
+    _MAX_FRAME_DT_SEC = 0.2
+
     def __init__(self) -> None:
         super().__init__("autoaim_node")
 
@@ -444,6 +446,7 @@ class AutoaimNode(Node):
             from rv_camera.galaxy_driver import GalaxyCameraDriver
 
             self._camera_driver = GalaxyCameraDriver(
+                logger=self.get_logger(),
                 serial_number=str(self.get_parameter("camera.serial_number").value),
                 width=int(self.get_parameter("camera.width").value),
                 height=int(self.get_parameter("camera.height").value),
@@ -466,6 +469,10 @@ class AutoaimNode(Node):
             self._capture_thread.start()
             capture_mode = "direct_galaxy"
         else:
+            self._topic_condition = threading.Condition()
+            self._pending_image = None
+            self._topic_stamp = None
+            self._topic_gap = False
             self.create_subscription(
                 Image,
                 image_raw_topic,
@@ -473,10 +480,14 @@ class AutoaimNode(Node):
                 sensor_qos,
                 callback_group=self._image_cb_group,
             )
+            self._capture_thread = threading.Thread(
+                target=self._topic_capture_loop, name="autoaim_topic_capture", daemon=True
+            )
+            self._capture_thread.start()
             capture_mode = f"topic({image_raw_topic})"
 
         self.get_logger().info(
-            f"AutoaimNode ready | capture={capture_mode} | detector={self.detector.active_backend} | "
+            f"AutoaimNode process started | capture={capture_mode} | detector={self.detector.active_backend} | "
             f"tracker={self._tracker_type} | v0={self.projectile.bullet_speed_mps:.1f}m/s | "
             f"f={self._focal_length_px:.1f}px"
         )
@@ -618,7 +629,7 @@ class AutoaimNode(Node):
             self._last_frame_stamp = None
             raw_dt = mono_dt
 
-        return min(0.2, max(1e-4, raw_dt))
+        return min(self._MAX_FRAME_DT_SEC, max(1e-4, raw_dt))
 
     # ------------------------------------------------------------------
     # 目标关联
@@ -814,11 +825,21 @@ class AutoaimNode(Node):
             status_text=status_text,
         )
 
+    def _reset_after_image_gap(self) -> None:
+        """断流后丢弃旧状态，恢复首帧重新建立时间基准。"""
+        self.aim_solver.reset_fire_readiness()
+        self.ekf.reset()
+        self.kf_cv.reset()
+        self._last_frame_mono = None
+        self._last_frame_stamp = None
+
     def _direct_capture_loop(self) -> None:
         """同进程直采消费线程：从 GalaxyCameraDriver 取最新 BGR 帧并复用 _process_frame。"""
         assert self._camera_driver is not None
         while not self._capture_stop_event.is_set() and rclpy.ok():
-            frame, capture_mono = self._camera_driver.get_frame()
+            frame, capture_mono, gap = self._camera_driver.get_frame_with_gap()
+            if gap > self._MAX_FRAME_DT_SEC and self._last_frame_mono is not None:
+                self._reset_after_image_gap()
             if frame is None:
                 time.sleep(0.0005)
                 continue
@@ -834,13 +855,53 @@ class AutoaimNode(Node):
             try:
                 self._process_frame(frame, image_stamp_sec)
             except Exception as exc:
-                self.get_logger().error(
-                    f"Direct capture frame processing error: {exc}",
-                    throttle_duration_sec=1.0,
-                )
+                self._stop_after_frame_error(now_mono, f"Direct capture frame processing error: {exc}")
+
+    def _stop_after_frame_error(self, timestamp: float, reason: str) -> None:
+        """处理失败打断连续观测，下一帧不得沿用失败前的就绪计数。"""
+        self.aim_solver.reset_fire_readiness()
+        _, _, yaw, pitch, _, _, valid = self._read_gimbal_snapshot()
+        self._publish_safe_stop(timestamp, yaw if valid else 0.0, pitch if valid else 0.0, reason)
 
     def _on_image(self, msg: Image) -> None:
-        image_stamp_sec = self._stamp_to_sec(msg.header.stamp)
+        """接收回调只记录相邻消息的连续性，不等待解码和推理。"""
+        stamp = self._stamp_to_sec(msg.header.stamp)
+        with self._topic_condition:
+            if self._capture_stop_event.is_set():
+                return
+            if stamp > 0.0 and math.isfinite(stamp):
+                if self._topic_stamp is not None:
+                    delta = stamp - self._topic_stamp
+                    if delta < 0.0 or delta > self._MAX_FRAME_DT_SEC:
+                        self._topic_gap = True
+                self._topic_stamp = stamp
+            else:
+                # 无效时间戳无法证明观测连续，保留上次有效时间供后续比较。
+                self._topic_gap = True
+            # 覆盖旧消息时保留断流标记，直到处理线程取走恢复后的图像。
+            self._pending_image = (msg, stamp)
+            self._topic_condition.notify()
+
+    def _topic_capture_loop(self) -> None:
+        while True:
+            with self._topic_condition:
+                self._topic_condition.wait_for(
+                    lambda: self._pending_image is not None or self._capture_stop_event.is_set()
+                )
+                if self._capture_stop_event.is_set():
+                    return
+                msg, stamp = self._pending_image
+                self._pending_image = None
+                gap, self._topic_gap = self._topic_gap, False
+
+            if gap:
+                self._reset_after_image_gap()
+            try:
+                self._process_topic_image(msg, stamp)
+            except Exception as exc:
+                self._stop_after_frame_error(time.perf_counter(), f"Topic frame processing error: {exc}")
+
+    def _process_topic_image(self, msg: Image, image_stamp_sec: float) -> None:
         frame = decode_image_to_bgr(
             msg.data,
             height=int(msg.height),
@@ -1148,6 +1209,10 @@ class AutoaimNode(Node):
 
     def destroy_node(self) -> bool:
         self._capture_stop_event.set()
+        if not self._direct_capture:
+            with self._topic_condition:
+                self._pending_image = None
+                self._topic_condition.notify_all()
         capture_still_alive = False
         if self._capture_thread is not None and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.0)
@@ -1160,7 +1225,7 @@ class AutoaimNode(Node):
             self._camera_driver = None
         if capture_still_alive:
             self.get_logger().warn(
-                "Direct capture thread did not exit within 1.0s; skipping detector.close() to avoid CUDA UAF"
+                "Capture thread did not exit within 1.0s; skipping detector.close() to avoid CUDA UAF"
             )
         elif hasattr(self, "detector") and hasattr(self.detector, "close"):
             try:

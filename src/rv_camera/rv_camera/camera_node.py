@@ -97,6 +97,7 @@ class CameraNode(Node):
 
         if source_type == "galaxy":
             self._driver = GalaxyCameraDriver(
+                logger=self.get_logger(),
                 serial_number=str(self.get_parameter("serial_number").value),
                 width=self.width,
                 height=self.height,
@@ -119,7 +120,7 @@ class CameraNode(Node):
 
         self._driver.start()
         self._timer = self.create_timer(1.0 / max(self.fps * 1.5, 60.0), self._poll_frame)
-        self.get_logger().info(f"CameraNode started (source_type='{source_type}')")
+        self.get_logger().info(f"CameraNode process started (source_type='{source_type}')")
 
     def _poll_frame(self) -> None:
         frame, _ = self._driver.get_frame()
