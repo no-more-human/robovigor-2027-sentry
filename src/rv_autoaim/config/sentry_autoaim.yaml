@@ -146,3 +146,6 @@ autoaim_node:
       host: "0.0.0.0"
       port: 5000
       jpeg_quality: 75
+      stream_width: 640                   # 推流缩放宽度（宽或高任一维设为 0 即保持原图分辨率）
+      stream_height: 512                  # 推流缩放高度（宽或高任一维设为 0 即保持原图分辨率）
+      max_fps: 15.0                       # 推流编码帧率上限 (Hz)，无客户端时自动零开销短路

@@ -218,6 +218,9 @@ class AutoaimNode(Node):
         self.declare_parameter("web_monitor.host", "0.0.0.0")
         self.declare_parameter("web_monitor.port", 5000)
         self.declare_parameter("web_monitor.jpeg_quality", 75)
+        self.declare_parameter("web_monitor.stream_width", 640)
+        self.declare_parameter("web_monitor.stream_height", 512)
+        self.declare_parameter("web_monitor.max_fps", 15.0)
 
         default_self = str(self.get_parameter("default_self_color").value).lower()
         self._self_color_id = 1 if default_self == "red" else 2
@@ -381,6 +384,9 @@ class AutoaimNode(Node):
             host=str(self.get_parameter("web_monitor.host").value),
             port=int(self.get_parameter("web_monitor.port").value),
             jpeg_quality=int(self.get_parameter("web_monitor.jpeg_quality").value),
+            stream_width=int(self.get_parameter("web_monitor.stream_width").value),
+            stream_height=int(self.get_parameter("web_monitor.stream_height").value),
+            max_fps=float(self.get_parameter("web_monitor.max_fps").value),
         )
         self.monitor.start()
 
@@ -408,6 +414,9 @@ class AutoaimNode(Node):
         self._last_frame_mono: Optional[float] = None
         self._last_frame_stamp: Optional[float] = None
         self._fps_ema = 0.0
+        # 跟踪当前 Web HUD 是否处于停机态（None=正常态，字符串=停机状态标识），
+        # 仅首次进入停机、停机原因变化及恢复正常时强制刷新，稳态停机帧遵守 max_fps。
+        self._monitor_stop_state: Optional[str] = None
 
         sensor_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -790,9 +799,14 @@ class AutoaimNode(Node):
         detections,
         state_age_sec: float,
         status_text: str = "",
+        state_changed: Optional[bool] = None,
     ) -> None:
-        """安全停机时刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
-        if not self.monitor.enable:
+        """安全停机时刷新 HUD：状态变化时强制刷新（无客户端也缓存 1 帧诊断图），稳态遵守 max_fps。"""
+        stop_key = status_text or "SAFE_STOP"
+        if state_changed is None:
+            state_changed = self._monitor_stop_state != stop_key
+        self._monitor_stop_state = stop_key
+        if not self.monitor.should_push(force=state_changed, cache_when_idle=state_changed):
             return
         nis, rejected = self._tracker_diagnostics()
         self.monitor.render_and_push(
@@ -812,6 +826,9 @@ class AutoaimNode(Node):
             imu_age_ms=self._last_imu_age_sec * 1000.0,
             state_age_ms=state_age_sec * 1000.0,
             status_text=status_text,
+            force=state_changed,
+            cache_when_idle=state_changed,
+            is_stop_frame=True,
         )
 
     def _direct_capture_loop(self) -> None:
@@ -871,14 +888,19 @@ class AutoaimNode(Node):
                 f"invalid image message: encoding={msg.encoding!r}, "
                 f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
             )
-            if self.monitor.enable:
+            stop_status = f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})"
+            state_changed = self._monitor_stop_state != stop_status
+            if self.monitor.should_push(force=state_changed, cache_when_idle=state_changed):
                 placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
                 self._render_stop_monitor(
                     placeholder,
                     [],
                     self._estimate_state_age_sec(image_stamp_sec),
-                    status_text=f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})",
+                    status_text=stop_status,
+                    state_changed=state_changed,
                 )
+            else:
+                self._monitor_stop_state = stop_status
             return
         self._process_frame(frame, image_stamp_sec)
 
@@ -1114,8 +1136,13 @@ class AutoaimNode(Node):
                 )
         self._target_pub.publish(tgt_msg)
 
-        # 3. 可选渲染 Web Monitor 调试流
-        if self.monitor.enable:
+        # 3. 可选渲染 Web Monitor 调试流（从停机恢复正常时强制刷新，无客户端时清除旧停机缓存）
+        recovered_from_stop = self._monitor_stop_state is not None
+        self._monitor_stop_state = None
+        if self.monitor.should_push(
+            force=recovered_from_stop,
+            clear_if_no_clients=recovered_from_stop,
+        ):
             c_px = (
                 self.pose_solver.project_world_point_to_pixel(center_world, imu_quat)
                 if out.tracking
@@ -1143,11 +1170,18 @@ class AutoaimNode(Node):
                 rejected=rejected,
                 imu_age_ms=self._last_imu_age_sec * 1000.0,
                 state_age_ms=self._last_state_age_sec * 1000.0,
+                force=recovered_from_stop,
+                clear_if_no_clients=recovered_from_stop,
             )
 
 
     def destroy_node(self) -> bool:
         self._capture_stop_event.set()
+        if hasattr(self, "monitor"):
+            try:
+                self.monitor.stop()
+            except Exception:
+                pass
         capture_still_alive = False
         if self._capture_thread is not None and self._capture_thread.is_alive():
             self._capture_thread.join(timeout=1.0)
