@@ -48,6 +48,7 @@ class _RenderTask:
     imu_age_ms: float
     state_age_ms: float
     status_text: str
+    generation: int = 0
 
 
 class WebDebugMonitor:
@@ -82,6 +83,8 @@ class WebDebugMonitor:
         self._jpeg_cond = threading.Condition()
         self._latest_jpeg: Optional[bytes] = None
         self._jpeg_seq = 0
+        self._cache_generation = 0
+        self._has_cached_or_inflight = False
 
         self._stop_event = threading.Event()
         self._app = None
@@ -159,7 +162,6 @@ class WebDebugMonitor:
             if new_fps is not None:
                 self.max_fps = new_fps
                 self._min_push_interval = (1.0 / self.max_fps) if self.max_fps > 0.0 else 0.0
-                self._last_push_mono = 0.0
             if new_quality is not None:
                 self.jpeg_quality = new_quality
             return {
@@ -180,22 +182,33 @@ class WebDebugMonitor:
         return self.enable and self.active_clients > 0
 
     def _clear_cached_frame(self) -> None:
+        """清空待编码槽与缓存 JPEG，并递增代次使在途编码任务结果失效。"""
         with self._slot_cond:
             self._pending_task = None
-        with self._jpeg_cond:
-            self._latest_jpeg = None
+            with self._jpeg_cond:
+                if not self._has_cached_or_inflight and self._latest_jpeg is None:
+                    return
+                self._cache_generation += 1
+                self._latest_jpeg = None
+                self._has_cached_or_inflight = False
 
-    def should_push(self, now_mono: Optional[float] = None, force: bool = False) -> bool:
+    def should_push(
+        self,
+        now_mono: Optional[float] = None,
+        force: bool = False,
+        clear_if_no_clients: bool = False,
+    ) -> bool:
         """快速判断当前帧是否需要投递给网页监控。
 
         - 普通帧：无客户端或未到限频间隔时直接短路；
-        - 强制帧（如安全停机 HUD）：有客户端时绕过限频立即放行，无客户端时清除缓存防止新连接看到旧状态。
+        - 状态切换强制帧（``force=True``）：有客户端时绕过限频立即放行；
+        - 停机等场景（``force=True`` 或 ``clear_if_no_clients=True``）：无客户端时清除缓存并使在途任务失效。
         """
         if not self.enable:
             return False
         with self._client_lock:
             if self._active_clients <= 0:
-                if force:
+                if force or clear_if_no_clients:
                     self._clear_cached_frame()
                 return False
             if force:
@@ -519,6 +532,9 @@ class WebDebugMonitor:
 
             if jpg is not None:
                 with self._jpeg_cond:
+                    # 拒绝缓存清理前启动的旧代次在途任务，防止覆盖已清理的停机状态
+                    if task.generation != self._cache_generation:
+                        continue
                     self._latest_jpeg = jpg
                     self._jpeg_seq += 1
                     self._jpeg_cond.notify_all()
@@ -542,11 +558,12 @@ class WebDebugMonitor:
         state_age_ms: float = 0.0,
         status_text: str = "",
         force: bool = False,
+        clear_if_no_clients: bool = False,
     ) -> Optional[np.ndarray]:
         """非阻塞投递最新帧与 HUD 元数据至后台编码线程。
 
-        无客户端或普通帧处于限频窗口内时零开销返回；`force=True`（如安全停机 HUD）
-        绕过限频立即投递覆盖旧待编码任务，无客户端时清除历史缓存帧。
+        无客户端或普通帧处于限频窗口内时零开销返回；`force=True`（如安全停机状态切换）
+        绕过限频立即投递覆盖旧待编码任务，无客户端时清除历史缓存帧并使在途任务失效。
         """
         if not self.enable:
             return None
@@ -554,7 +571,7 @@ class WebDebugMonitor:
         now = time.perf_counter()
         with self._client_lock:
             if self._active_clients <= 0:
-                if force:
+                if force or clear_if_no_clients:
                     self._clear_cached_frame()
                 return None
             if (
@@ -565,25 +582,6 @@ class WebDebugMonitor:
             ):
                 return None
             self._last_push_mono = now
-
-        task = _RenderTask(
-            bgr_frame=bgr_frame,
-            detections=tuple(detections),
-            center_px=center_px,
-            aim_px=aim_px,
-            distance_m=distance_m,
-            omega_rad_s=omega_rad_s,
-            bullet_speed_mps=bullet_speed_mps,
-            fire=fire,
-            fps=fps,
-            tracker_sigma_m=tracker_sigma_m,
-            yaw_sigma_rad=yaw_sigma_rad,
-            nis=nis,
-            rejected=rejected,
-            imu_age_ms=imu_age_ms,
-            state_age_ms=state_age_ms,
-            status_text=status_text,
-        )
 
         # 若外部未调用 start() 但仍直接测试 render_and_push，延迟启动后台编码线程
         if self._worker_thread is None or not self._worker_thread.is_alive():
@@ -596,6 +594,27 @@ class WebDebugMonitor:
                 self._worker_thread.start()
 
         with self._slot_cond:
-            self._pending_task = task
+            with self._jpeg_cond:
+                generation = self._cache_generation
+                self._has_cached_or_inflight = True
+            self._pending_task = _RenderTask(
+                bgr_frame=bgr_frame,
+                detections=tuple(detections),
+                center_px=center_px,
+                aim_px=aim_px,
+                distance_m=distance_m,
+                omega_rad_s=omega_rad_s,
+                bullet_speed_mps=bullet_speed_mps,
+                fire=fire,
+                fps=fps,
+                tracker_sigma_m=tracker_sigma_m,
+                yaw_sigma_rad=yaw_sigma_rad,
+                nis=nis,
+                rejected=rejected,
+                imu_age_ms=imu_age_ms,
+                state_age_ms=state_age_ms,
+                status_text=status_text,
+                generation=generation,
+            )
             self._slot_cond.notify()
         return None

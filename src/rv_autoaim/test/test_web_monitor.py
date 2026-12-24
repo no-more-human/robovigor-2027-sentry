@@ -178,6 +178,8 @@ def test_runtime_config_update_without_restart():
         assert cfg["max_fps"] == 30.0
         assert cfg["jpeg_quality"] == 90
 
+        # 等待超过新帧率间隔 (1/30 s) 后推第二帧，验证原图分辨率生效
+        time.sleep(0.04)
         monitor.render_and_push(frame, [])
         assert _wait_for_seq(monitor, 2, timeout=1.0)
         img2 = cv2.imdecode(np.frombuffer(monitor._latest_jpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
@@ -274,5 +276,63 @@ def test_force_push_bypasses_rate_limit_and_clears_stale_cache():
         assert not monitor.should_push(force=True)
         assert monitor._latest_jpeg is None
         assert monitor._jpeg_seq == 2
+    finally:
+        monitor.stop()
+
+
+def test_inflight_encode_rejected_after_cache_clear():
+    """验证清理缓存时递增代次，编码线程中已在途的旧任务完成后不能写回过期 JPEG。"""
+    import threading
+
+    monitor = WebDebugMonitor(enable=True, stream_width=320, stream_height=256, max_fps=15.0)
+    monitor.enable = True
+    encode_started = threading.Event()
+    allow_finish = threading.Event()
+    orig_render = monitor._render_and_encode
+
+    def _slow_render(task):
+        encode_started.set()
+        allow_finish.wait(timeout=2.0)
+        return orig_render(task)
+
+    monitor._render_and_encode = _slow_render
+    try:
+        with monitor._client_lock:
+            monitor._active_clients = 1
+        frame = np.zeros((512, 640, 3), dtype=np.uint8)
+
+        # 1. 推送一帧 FIRE PERMIT 任务，等待编码线程将其取走进入在途状态
+        monitor.render_and_push(frame, [], fire=1)
+        assert encode_started.wait(timeout=1.0)
+
+        # 2. 客户端断开并触发停机清理（即便在途任务尚未完成，也应递增代次）
+        with monitor._client_lock:
+            monitor._active_clients = 0
+        assert not monitor.should_push(force=False, clear_if_no_clients=True)
+
+        # 3. 放行旧在途编码任务完成，其结果必须因代次过期被拒绝写入 _latest_jpeg
+        allow_finish.set()
+        time.sleep(0.08)
+        assert monitor._latest_jpeg is None
+        assert monitor._jpeg_seq == 0
+    finally:
+        allow_finish.set()
+        monitor.stop()
+
+
+def test_config_update_does_not_reset_rate_limit():
+    monitor = WebDebugMonitor(enable=True, stream_width=320, stream_height=256, max_fps=15.0)
+    monitor.enable = True
+    try:
+        with monitor._client_lock:
+            monitor._active_clients = 1
+        frame = np.zeros((512, 640, 3), dtype=np.uint8)
+        monitor.render_and_push(frame, [])
+        assert _wait_for_seq(monitor, 1, timeout=1.0)
+        assert not monitor.should_push()
+
+        # 重复提交相同 max_fps 不应清零上次投递计时从而绕过限频
+        monitor.update_stream_config(max_fps=15.0)
+        assert not monitor.should_push()
     finally:
         monitor.stop()

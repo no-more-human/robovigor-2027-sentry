@@ -414,6 +414,9 @@ class AutoaimNode(Node):
         self._last_frame_mono: Optional[float] = None
         self._last_frame_stamp: Optional[float] = None
         self._fps_ema = 0.0
+        # 跟踪当前 Web HUD 是否处于停机态（None=正常态，字符串=停机状态标识），
+        # 仅首次进入停机、停机原因变化及恢复正常时强制刷新，稳态停机帧遵守 max_fps。
+        self._monitor_stop_state: Optional[str] = None
 
         sensor_qos = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
@@ -797,8 +800,11 @@ class AutoaimNode(Node):
         state_age_sec: float,
         status_text: str = "",
     ) -> None:
-        """安全停机时强制刷新 HUD，避免 Web Monitor 继续显示上一帧的 FIRE PERMIT。"""
-        if not self.monitor.should_push(force=True):
+        """安全停机时刷新 HUD：状态变化时强制刷新，持续停机稳态遵守 max_fps 限频。"""
+        stop_key = status_text or "SAFE_STOP"
+        state_changed = self._monitor_stop_state != stop_key
+        self._monitor_stop_state = stop_key
+        if not self.monitor.should_push(force=state_changed, clear_if_no_clients=True):
             return
         nis, rejected = self._tracker_diagnostics()
         self.monitor.render_and_push(
@@ -818,7 +824,8 @@ class AutoaimNode(Node):
             imu_age_ms=self._last_imu_age_sec * 1000.0,
             state_age_ms=state_age_sec * 1000.0,
             status_text=status_text,
-            force=True,
+            force=state_changed,
+            clear_if_no_clients=True,
         )
 
     def _direct_capture_loop(self) -> None:
@@ -878,14 +885,18 @@ class AutoaimNode(Node):
                 f"invalid image message: encoding={msg.encoding!r}, "
                 f"size={msg.width}x{msg.height}, step={msg.step}, bytes={len(msg.data)}",
             )
-            if self.monitor.should_push(force=True):
+            stop_status = f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})"
+            state_changed = self._monitor_stop_state != stop_status
+            if self.monitor.should_push(force=state_changed, clear_if_no_clients=True):
                 placeholder = np.zeros((480, 640, 3), dtype=np.uint8)
                 self._render_stop_monitor(
                     placeholder,
                     [],
                     self._estimate_state_age_sec(image_stamp_sec),
-                    status_text=f"SAFE STOP: INVALID IMAGE ({msg.encoding} {msg.width}x{msg.height})",
+                    status_text=stop_status,
                 )
+            else:
+                self._monitor_stop_state = stop_status
             return
         self._process_frame(frame, image_stamp_sec)
 
@@ -1121,8 +1132,10 @@ class AutoaimNode(Node):
                 )
         self._target_pub.publish(tgt_msg)
 
-        # 3. 可选渲染 Web Monitor 调试流（无客户端或限频窗口内零开销跳过）
-        if self.monitor.should_push():
+        # 3. 可选渲染 Web Monitor 调试流（从停机恢复正常时强制刷新，其余遵守 max_fps 限频）
+        recovered_from_stop = self._monitor_stop_state is not None
+        self._monitor_stop_state = None
+        if self.monitor.should_push(force=recovered_from_stop):
             c_px = (
                 self.pose_solver.project_world_point_to_pixel(center_world, imu_quat)
                 if out.tracking
@@ -1150,6 +1163,7 @@ class AutoaimNode(Node):
                 rejected=rejected,
                 imu_age_ms=self._last_imu_age_sec * 1000.0,
                 state_age_ms=self._last_state_age_sec * 1000.0,
+                force=recovered_from_stop,
             )
 
 
