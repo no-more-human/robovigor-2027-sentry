@@ -23,6 +23,7 @@ setup(
     data_files=[
         ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        (os.path.join('share', package_name, 'behavior_trees'), glob('behavior_trees/*.xml')),
         (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
     ] + maps_data_files(),
@@ -34,6 +35,7 @@ setup(
     description='Nav2 omni MPPI navigation with Keepout filter for RMUL 2027',
     license='Apache-2.0',
     entry_points={'console_scripts': [
+        'move_to_free = sentry_navigation.move_to_free:main',
         'sim_guard = sentry_navigation.sim_guard:main',
         'send_goal = sentry_navigation.send_goal:main',
         'corner_speed_limiter = sentry_navigation.corner_speed_limiter:main',

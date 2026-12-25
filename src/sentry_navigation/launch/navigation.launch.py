@@ -27,6 +27,28 @@ def _nodes(context):
     use_sim = ParameterValue(LaunchConfiguration('use_sim_time'), value_type=bool)
     common = {'use_sim_time': use_sim}
     simulation = IfCondition(LaunchConfiguration('use_sim_time')).evaluate(context)
+    recovery = LaunchConfiguration('free_recovery').perform(context)
+    extra_nodes = []
+    bt_params = [params, common]
+    if recovery != 'off':
+        if not simulation:
+            raise RuntimeError('free_recovery requires use_sim_time:=true')
+        import yaml
+        local = yaml.safe_load(Path(params).read_text(encoding='utf-8'))[
+            'local_costmap']['local_costmap']['ros__parameters']
+        if not (local['global_frame'] == 'odom' and local['robot_base_frame'] == 'base_footprint'
+                and local['track_unknown_space'] and local['always_send_full_costmap']
+                and not local.get('footprint') and 'keepout_filter' in local['plugins']
+                and local['keepout_filter']['enabled']):
+            raise RuntimeError('Check local costmap before enabling free_recovery')
+        radius = max(0.35, local['robot_radius'] + local['footprint_padding'])
+        extra_nodes.append(Node(
+            package='sentry_navigation', executable='move_to_free', name='move_to_free',
+            output='screen', parameters=[str(share / 'config/move_to_free.yaml'),
+                                         common, {'radius': radius}]))
+        if recovery == 'auto':
+            bt_params.append({'default_nav_to_pose_bt_xml': str(
+                share / 'behavior_trees/navigate_with_free_recovery.xml')})
     odom_remaps = [('/chassis/odom', '/odom')] if simulation else []
     lifecycle_nodes_a = ['map_server', 'keepout_mask_server', 'costmap_filter_info_server']
     lifecycle_nodes_b = ['controller_server', 'planner_server', 'behavior_server', 'bt_navigator']
@@ -52,8 +74,9 @@ def _nodes(context):
         # 恢复动作（backup/spin）也走 _raw：贴着障碍倒车同样该受"近场限速"保护
         Node(package='nav2_behaviors', executable='behavior_server', name='behavior_server', output='screen',
              parameters=[params, common], remappings=[('cmd_vel', 'cmd_vel_nav_raw')]),
+        *extra_nodes,
         Node(package='nav2_bt_navigator', executable='bt_navigator', name='bt_navigator', output='screen',
-             parameters=[params, common], remappings=odom_remaps),
+             parameters=bt_params, remappings=odom_remaps),
         Node(package='nav2_lifecycle_manager', executable='lifecycle_manager', name='lifecycle_manager_nav',
              output='screen', parameters=[common, {'autostart': True, 'node_names': lifecycle_nodes_b}]),
         Node(package='twist_mux', executable='twist_mux', output='screen',
@@ -71,5 +94,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('robot_color', default_value='red'),
+        DeclareLaunchArgument('free_recovery', default_value='off',
+                              choices=['off', 'manual', 'auto']),
         OpaqueFunction(function=_nodes),
     ])

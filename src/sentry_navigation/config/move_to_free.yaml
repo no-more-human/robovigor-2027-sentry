@@ -1,0 +1,5 @@
+move_to_free:
+  ros__parameters:
+    # 半径由 navigation.launch.py 根据局部地图的 robot_radius + footprint_padding 提供。
+    directions: 36
+    margin: 0.10  # 终点外额外检查的距离（米），需根据仿真实测调整
