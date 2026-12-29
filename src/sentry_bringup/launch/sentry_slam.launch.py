@@ -15,6 +15,8 @@ def generate_launch_description():
     bringup = Path(get_package_share_directory('sentry_bringup'))
     sim = Path(get_package_share_directory('sentry_sim'))
     return LaunchDescription([
+        DeclareLaunchArgument('patrol_scan', default_value='false'),
+        DeclareLaunchArgument('fixed_scan', default_value='false'),
         DeclareLaunchArgument('slam', default_value='false'),
         DeclareLaunchArgument('gui', default_value='true'),
         DeclareLaunchArgument('rviz', default_value='false'),
@@ -26,6 +28,8 @@ def generate_launch_description():
                 'rviz': LaunchConfiguration('rviz'),
                 'rviz_config': str(sim / 'rviz/sentry_slam.rviz'),
                 'standalone_navigation': 'true',
+                'patrol_scan': LaunchConfiguration('patrol_scan'),
+                'fixed_scan': LaunchConfiguration('fixed_scan'),
             }.items(),
         ),
         Node(

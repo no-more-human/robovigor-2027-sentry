@@ -1,6 +1,7 @@
 // Copyright 2026 RoboVigor contributors
 // SPDX-License-Identifier: Apache-2.0
 #include <atomic>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -14,7 +15,7 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/bool.hpp>
 
-#include "sentry_sim/gimbal_math.hpp"
+#include "sentry_sim/patrol_sweep.hpp"
 
 namespace sentry_sim
 {
@@ -31,6 +32,20 @@ public:
       return;
     }
     small_yaw_ = model->GetJoint("small_yaw_joint");
+    fixed_ = sdf->HasElement("fixed_scan") && sdf->Get<bool>("fixed_scan");
+    pitch_ = model->GetJoint("patrol_pitch_joint");
+    if (fixed_ || pitch_) {
+      if (!small_yaw_) {
+        RCLCPP_ERROR(node_->get_logger(), "Scan model lacks small yaw");
+        return;
+      }
+      stop_ = node_->create_subscription<std_msgs::msg::Bool>(
+        "/estop", 1, [this](const std_msgs::msg::Bool::SharedPtr msg) {
+          stopped_.store(msg->data);
+        });
+      RCLCPP_INFO(node_->get_logger(), "Scan enabled: %s",
+        pitch_ ? "world yaw + asymmetric yaw + pitch" : "fixed base dual yaw");
+    }
     gimbal_ = joint_->GetChild();
     relative_target_ = joint_->Position(0);
     command_ = node_->create_subscription<std_msgs::msg::Bool>(
@@ -47,6 +62,9 @@ public:
   void Reset() override
   {
     requested_.store(false);
+    fault_ = false;
+    stalls_.fill(-1.0);
+    started_ = -1.0;
     active_ = false;
     last_publish_ = gazebo::common::Time::Zero;
     if (joint_) {
@@ -55,25 +73,82 @@ public:
   }
 
 private:
+  bool Stalled(size_t axis, double now, double error, double velocity)
+  {
+    if (!std::isfinite(error) || !std::isfinite(velocity)) {
+      return true;
+    }
+    if (std::abs(error) < 0.04 || std::abs(velocity) > 0.01) {
+      stalls_[axis] = -1.0;
+    } else if (stalls_[axis] < 0.0) {
+      stalls_[axis] = now;
+    }
+    return stalls_[axis] >= 0.0 && now - stalls_[axis] > 0.2;
+  }
+
+  void Scan(double now)
+  {
+    const bool stopped = stopped_.load() || (fixed_ && requested_.load());
+    const double heading = gimbal_->WorldPose().Rot().Yaw();
+    if (started_ < 0.0 || stopped || now < started_) {
+      started_ = now;
+      world_heading_ = heading;
+      stalls_.fill(-1.0);
+    }
+    const double t = now - started_;
+    const auto sweep = sweep_targets(t);
+    const double big = joint_->Position(0);
+    const double speed = pitch_ ? gimbal_->WorldAngularVel().Z() : joint_->GetVelocity(0);
+    const double error = pitch_ ? wrap_angle(world_heading_ + sweep.heading - heading) :
+      scan_wave(t, 20.0, 4.8) - big;
+    const double q = small_yaw_->Position(0);
+    const double v = small_yaw_->GetVelocity(0);
+    const double yaw_error = (pitch_ ? sweep.yaw : scan_wave(t, 8.0, 2.4)) - q;
+    const double p = pitch_ ? pitch_->Position(0) : 0.0;
+    const double w = pitch_ ? pitch_->GetVelocity(0) : 0.0;
+    if (!stopped && !fault_ &&
+      ((fixed_ && std::abs(big) > 0.4) || std::abs(q) > 0.192 || std::abs(p) > 0.295 ||
+      Stalled(0, now, error, speed) || Stalled(1, now, yaw_error, v) ||
+      (pitch_ && Stalled(2, now, sweep.pitch - p, w))))
+    {
+      fault_ = true;
+      RCLCPP_ERROR(node_->get_logger(), "Scan feedback fault or stall. Reset simulation to clear.");
+    }
+    const bool brake = stopped || fault_;
+    const double forward = pitch_ ? sweep.rate : 0.0;
+    joint_->SetForce(0, bounded_torque(
+      (brake ? 0.0 : 80.0 * error + 4.0 * forward) - 4.0 * speed, 5.0));
+    small_yaw_->SetForce(0, bounded_torque(
+      (brake ? 0.0 : 12.0 * yaw_error) - 0.38 * v, 0.6));
+    if (pitch_) {
+      pitch_->SetForce(0, bounded_torque(
+        (brake ? 0.0 : 12.0 * (sweep.pitch - p)) - 0.30 * w, 0.8));
+    }
+  }
+
   void Update(const gazebo::common::UpdateInfo & info)
   {
-    const bool requested = requested_.load();
-    if (requested != active_) {
-      if (requested) {
-        world_heading_ = gimbal_->WorldPose().Rot().Yaw();
-      } else {
-        relative_target_ = joint_->Position(0);
+    if (fixed_ || pitch_) {
+      Scan(info.simTime.Double());
+    } else {
+      const bool requested = requested_.load();
+      if (requested != active_) {
+        if (requested) {
+          world_heading_ = gimbal_->WorldPose().Rot().Yaw();
+        } else {
+          relative_target_ = joint_->Position(0);
+        }
+        active_ = requested;
       }
-      active_ = requested;
-    }
-    if (active_) {
       const double current = joint_->Position(0);
-      relative_target_ = hold_heading(
-        current, gimbal_->WorldPose().Rot().Yaw() - current, world_heading_);
+      if (active_) {
+        relative_target_ = hold_heading(
+          current, gimbal_->WorldPose().Rot().Yaw() - current, world_heading_);
+      }
+      const double rate = active_ ? gimbal_->WorldAngularVel().Z() : joint_->GetVelocity(0);
+      joint_->SetForce(0, bounded_torque(80.0 * wrap_angle(relative_target_ - current) -
+        4.0 * rate, 5.0));
     }
-    const double error = wrap_angle(relative_target_ - joint_->Position(0));
-    const double rate = active_ ? gimbal_->WorldAngularVel().Z() : joint_->GetVelocity(0);
-    joint_->SetForce(0, bounded_torque(80.0 * error - 4.0 * rate, 5.0));
     if (info.simTime < last_publish_ ||
       (info.simTime - last_publish_).Double() >= 1.0 / 50.0)
     {
@@ -85,12 +160,18 @@ private:
       state.position = {joint_->Position(0)};
       state.velocity = {joint_->GetVelocity(0)};
       state.effort = {joint_->GetForce(0)};
-      // 空载小轴自由转动，只读取 Gazebo 的实际关节状态。
+      // 发布实际关节反馈。
       if (small_yaw_) {
         state.name.push_back(small_yaw_->GetName());
         state.position.push_back(small_yaw_->Position(0));
         state.velocity.push_back(small_yaw_->GetVelocity(0));
         state.effort.push_back(small_yaw_->GetForce(0));
+      }
+      if (pitch_) {
+        state.name.push_back("patrol_pitch_joint");
+        state.position.push_back(pitch_->Position(0));
+        state.velocity.push_back(pitch_->GetVelocity(0));
+        state.effort.push_back(pitch_->GetForce(0));
       }
       states_->publish(state);
       auto message = PoseMessage(gimbal_->WorldPose());
@@ -113,6 +194,13 @@ private:
     return pose;
   }
 
+  bool fixed_{false};
+  double started_{-1.0};
+  std::atomic<bool> stopped_{false};
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr stop_;
+  bool fault_{false};
+  std::array<double, 3> stalls_{{-1.0, -1.0, -1.0}};
+  gazebo::physics::JointPtr pitch_;
   gazebo::physics::JointPtr joint_;
   gazebo::physics::JointPtr small_yaw_;
   gazebo::physics::LinkPtr gimbal_;

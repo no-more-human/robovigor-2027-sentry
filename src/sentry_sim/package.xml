@@ -43,4 +43,5 @@
   <export>
     <build_type>ament_cmake</build_type>
   </export>
+  <exec_depend>action_msgs</exec_depend>
 </package>

@@ -27,7 +27,9 @@ def test_display_keeps_all_geometry_on_four_main_wheels():
         return sorted((link.get('name'), mesh.get('filename')) for link in robot.findall('link')
                       for mesh in link.findall('visual/geometry/mesh'))
 
-    assert len(meshes(raw)) == 8
+    assert len(meshes(raw)) == 13
+    assert any(link == "small_yaw_link" and mesh.endswith("/sentry_small_yaw.dae")
+               for link, mesh in meshes(raw))
     assert meshes(display) == meshes(raw)
     assert len(display.findall('.//collision/geometry/cylinder')) == 4
     assert not any(link.get('name').startswith('roller_') for link in display.findall('link'))
@@ -36,7 +38,9 @@ def test_display_keeps_all_geometry_on_four_main_wheels():
     for i in range(1, 5):
         name = f'wheel_{i}_link'
         link = display.find(f"link[@name='{name}']")
-        assert len(link.findall('visual')) == 1
+        assert len(link.findall('visual')) == 2
+        assert link.findall('visual')[1].find('geometry/mesh').get('filename').endswith(
+            f'/sentry_wheel_{i}_rollers.dae')
         joint = display.find(f"joint[@name='wheel_{i}_joint']")
         original = raw.find(f"joint[@name='wheel_{i}_joint']")
         assert joint.get('type') == 'continuous'

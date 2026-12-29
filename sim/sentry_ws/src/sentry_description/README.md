@@ -28,21 +28,20 @@ base_link
 
 镜头局部 TF 为 `front_camera_link → front_camera_optical_frame`。两个坐标系共用镜头原点，光学坐标的 X 向图像右侧、Y 向下、Z 向前。启动时加 `camera_view:=true` 可同时打开局部视图，短粗轴表示本体，长细轴表示光学系。
 
-从 `urdf/sentry.urdf.xacro` 看起。`chassis.xacro` 定义底盘和四个轮轴，`gimbal.xacro` 定义转台，`sensors.xacro` 把两个雷达固定到转台上。大 yaw 转动时，两台雷达随它转；大 yaw 保持不动，单独转小 yaw 时，两台雷达相对底盘的位置和方向都保持不变。小 yaw 的示意原点取在大 yaw 原点，只表达相对角度。整块上装 CAD 外观仍挂在大 yaw。
+从 `urdf/sentry.urdf.xacro` 看起。`chassis.xacro` 定义底盘和四个轮轴，`gimbal.xacro` 定义转台，`sensors.xacro` 把两个雷达固定到转台上。大 yaw 转动时，两台雷达随它转；大 yaw 保持不动，单独转小 yaw 时，两台雷达相对底盘的位置和方向都保持不变。小 yaw 的示意原点取在大 yaw 原点，只表达相对角度。小 yaw 网格相对该原点上移 145 mm，随小 yaw 独立转动。
 
-安装参数集中在 `config/frames.yaml`，`xyz` 以米为单位，`rpy` 是绕 X、Y、Z 的固定轴转角，单位为弧度。两台雷达的外壳位姿相对大 yaw。Odin 的右侧 TX 窗在显示网格的 (37, 15, 0) mm 处，正前面有一片 `Odin亚克力`，外表面在 X = 40.8 mm。仿真把出口放在这片护板外侧的 (41, 15, 0) mm，沿局部 +X 扫描。`/lidar/points` 与可见射线共用这个原点。此处用单一出口近似，不模拟透过亚克力的折射或衰减。[Odin1 Lite 硬件图](https://manifoldtechltd.github.io/wiki/odin_series/odin1lite/2.%20HW%20Description_.html)
+安装参数集中在 `config/frames.yaml`，`xyz` 以米为单位，`rpy` 是绕 X、Y、Z 的固定轴转角，单位为弧度。两台雷达的外壳位姿相对大 yaw。Odin 的右侧 TX 窗在显示网格的 (37, 15, 0) mm 处，总装中正前方的亚克力板在显示网格中已隐藏，外表面在 X = 40.8 mm。仿真把出口放在这片护板外侧的 (41, 15, 0) mm，沿局部 +X 扫描。`/lidar/points` 与可见射线共用这个原点。此处用单一出口近似，不模拟透过亚克力的折射或衰减。[Odin1 Lite 硬件图](https://manifoldtechltd.github.io/wiki/odin_series/odin1lite/2.%20HW%20Description_.html)
 
-Livox 使用总装中 `mid-360-asm（带范围）V2.001` 的安装参考，省去 CAD 里的视场显示体，S 型外壳用 65 × 65 × 60 mm 的圆角显示网格表示。两处扫描原点均为仿真名义值，实车测量中心相对零件原点的偏移还要按设备与安装标定。[Mid-360S 外形与参数](https://www.livoxtech.com/cn/mid-360s/specs)
+Livox 使用总装中 `mid-360-asm（带范围）V2.001` 的安装参考，省去 CAD 里的视场显示体，Mid-360S 使用官方 STEP 网格，含接头的外廓约为 70.74 × 64.89 × 60 mm。仿真保留水平扫描，仅在外观上补偿 −48° 安装倾角。两台雷达的实车外参仍需标定。
 
-RViz 和 Gazebo 默认加载 `meshes/navigation/` 里的 8 个 DAE 文件，长度单位为米。底盘按原总装外廓重画为圆角护板、平台和护栏，四只全向轮保留轮毂和两排滚子。轮心、轴向和轮子半径沿用 URDF。转台从 CAD 保留主要零件的外形，省去细小紧固件。平板保留边线，轮缘等曲面用平滑法线着色。Mid-360S 单独建模，底座保留四个圆角，上方使用连续的曲面扫描罩。底盘的碰撞盒、四轮的碰撞圆柱及刚体惯量单独定义。
+RViz 和 Gazebo 使用 `meshes/navigation/` 中的 13 个 DAE，单位为米。底盘、大 yaw、小 yaw 和两台雷达各有独立网格，四轮分别加载轮毂与滚子。碰撞体与惯量单独定义。
 
-日常改 URDF 或运行仿真直接使用随包提供的 DAE。要重新生成外观，在 `sentry_ws` 下运行下面这条命令，把路径换成自己的总装文件，并把配套零件留在原来的相对路径。生成工具需要 NumPy 和 SciPy。
+旧版生成器只用于对比简化模型。它会把滚子并入车轮，直接覆盖当前网格会导致滚子重叠。在 `sentry_ws` 下运行时务必指定独立的临时输出目录。工具需要 NumPy、SciPy 和配套的总装零件。
 
 ```bash
-python3 tools/smooth_navigation_visuals.py "/path/to/哨兵总装.SLDASM"
+out=$(mktemp -d) &&
+python3 tools/smooth_navigation_visuals.py "/path/to/哨兵总装.SLDASM" --output "$out"
 ```
-
-`tools/parametric_base.py` 画底盘、护栏和轮子。上装从总装显示缓存读取，Odin 从包内的原始 STL 读取，Mid-360S 按外壳截面生成。原装配中“零件2”和“零件3”缺少显示面。
 
 只在 RViz 看模型时，在已加载工作空间的终端运行
 

@@ -84,9 +84,9 @@ def test_odin_scan_starts_on_the_outer_face_in_front_of_tx():
     position = dae.find(".//{*}vertices/{*}input[@semantic='POSITION']").get('source')[1:]
     array = dae.find(f".//{{*}}source[@id='{position}']/{{*}}float_array")
     front = np.fromstring(array.text, sep=' ').reshape(-1, 3)[:, 0].max()
-    np.testing.assert_allclose(front, .037, atol=1e-6)
-    # 当前总装亚克力外表面距 TX 外窗 3.8 mm，取整到下一个毫米。
-    np.testing.assert_allclose(pose[:3, 3], [front + .004, .015, 0], atol=1e-6)
+    np.testing.assert_allclose(front, .0368, atol=1e-6)
+    # 当前总装亚克力外表面距官方数模前端约 4 mm，取整到下一个毫米。
+    np.testing.assert_allclose(pose[:3, 3], [front + .0042, .015, 0], atol=1e-6)
     np.testing.assert_allclose(pose[:3, :3], np.eye(3))
 
 

@@ -26,6 +26,8 @@ def generate_launch_description() -> LaunchDescription:
 
     return LaunchDescription(
         [
+            DeclareLaunchArgument("patrol_scan", default_value="false"),
+            DeclareLaunchArgument("fixed_scan", default_value="false"),
             DeclareLaunchArgument("gui", default_value="true"),
             DeclareLaunchArgument("rviz", default_value="true"),
             DeclareLaunchArgument("standalone_navigation", default_value="false"),
@@ -53,6 +55,8 @@ def generate_launch_description() -> LaunchDescription:
             IncludeLaunchDescription(
                 PythonLaunchDescriptionSource(str(sim_share / "launch" / "sentry_spawn_robot.launch.py")),
                 launch_arguments={
+                    "fixed_scan": LaunchConfiguration("fixed_scan"),
+                    "patrol_scan": LaunchConfiguration("patrol_scan"),
                     "x": LaunchConfiguration("x"),
                     "y": LaunchConfiguration("y"),
                     "z": LaunchConfiguration("z"),

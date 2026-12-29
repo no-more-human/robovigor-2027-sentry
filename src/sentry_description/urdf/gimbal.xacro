@@ -8,7 +8,7 @@
   <link name="gimbal_yaw_link">
     <visual>
       <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_turntable.dae"/></geometry>
-      <material name="turntable_gray"><color rgba="0.55 0.58 0.62 1"/></material>
+      <material name="turntable_gray"><color rgba="0.13 0.15 0.18 1"/></material>
     </visual>
     <inertial>
       <origin xyz="0.0325 -0.0015 0.132"/>
@@ -24,6 +24,10 @@
   </joint>
 
   <link name="small_yaw_link">
+    <visual>
+      <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_small_yaw.dae"/></geometry>
+      <material name="turntable_gray"/>
+    </visual>
     <inertial>
       <mass value="0.02"/>
       <inertia ixx="0.0000082" iyy="0.0000082" izz="0.000016" ixy="0" ixz="0" iyz="0"/>

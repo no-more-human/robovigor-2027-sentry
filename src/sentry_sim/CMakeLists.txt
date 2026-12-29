@@ -40,6 +40,7 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(DIRECTORY patrol DESTINATION share/${PROJECT_NAME} FILES_MATCHING PATTERN "*.dae")
 install(DIRECTORY worlds urdf launch config rviz
   DESTINATION share/${PROJECT_NAME}
   PATTERN "__pycache__" EXCLUDE

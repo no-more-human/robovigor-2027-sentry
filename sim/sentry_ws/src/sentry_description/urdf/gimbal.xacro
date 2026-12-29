@@ -4,7 +4,7 @@
   <link name="gimbal_yaw_link">
     <visual>
       <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_turntable.dae"/></geometry>
-      <material name="turntable_gray"><color rgba="0.55 0.58 0.62 1"/></material>
+      <material name="turntable_gray"><color rgba="0.13 0.15 0.18 1"/></material>
     </visual>
     <!-- 保留上装的仿真质量、质心和惯量估值。 -->
     <inertial>
@@ -20,8 +20,13 @@
     <dynamics damping="0" friction="0"/>
   </joint>
 
-  <!-- 空载小 yaw 只表示相对转角，示意原点取在大 yaw 原点。 -->
+  <!-- 保留仿真关节原点，网格相对大 yaw 上移 145 mm。 -->
   <link name="small_yaw_link">
+    <visual>
+      <origin xyz="0 0 0.145"/>
+      <geometry><mesh filename="package://sentry_description/meshes/navigation/sentry_small_yaw.dae"/></geometry>
+      <material name="turntable_gray"/>
+    </visual>
     <!-- 给 Gazebo 被动转动体一个小的正惯量，数值仅用于仿真。 -->
     <inertial>
       <mass value="0.02"/>
